@@ -18,5 +18,5 @@ jobs:
           git config user.name "Sophon-001"
           git config user.email "sophon-001@users.noreply.github.com"
           git add -A
-          git commit -m "ARC OS voice JARVIS: Gemini-only voice with working model"
+          git commit -m "ARC OS final: all 16 tabs functional + adaptive personal JARVIS memory"
           git push
