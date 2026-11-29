@@ -854,7 +854,11 @@ router.post('/ask', requireAuth, async (req, res) => {
   // It queries only the existing database, enforces permissions
   // server-side, and never fabricates data that is not recorded.
   const { askArc } = require('./jarvis');
+  const mem = require('./memory');
   try {
+    const settings = await mem.getSettings(req.user.id);
+    const temp = req.body.temp === true || settings.tempMode;
+    const memOn = settings.memoryEnabled && !temp;
     const out = await askArc(req.user, req.body.question || '');
     // Conversational layer, VOICE ONLY: when the question came from
     // voice (wake word or Talk to ARC), Gemini rephrases the grounded
@@ -864,17 +868,102 @@ router.post('/ask', requireAuth, async (req, res) => {
     // served unchanged (conversational: false). Typed questions skip
     // this and stay exactly as the engine wrote them. Navigation
     // (nav / direct / links) is never touched by the rephrase.
+    // Personalization: the rephrase also receives this user's own
+    // saved memory/personality block (style only — never facts), and
+    // a formal tone for official business. No memory → no block.
     if (req.body.voice === true) {
       const { rephraseWithGemini } = require('./gemini');
       const firstName = String(req.user.name || '').replace(/^Dr\s+/i, '').split(' ')[0];
-      const spoken = await rephraseWithGemini({ question: req.body.question || '', recordAnswer: out.answer, firstName, domain: req.user.domain });
+      const persona = (settings.personalityEnabled && !temp)
+        ? await mem.personaBlock(req.user.id, req.body.question || '') : '';
+      const spoken = await rephraseWithGemini({ question: req.body.question || '', recordAnswer: out.answer, firstName, domain: req.user.domain, persona });
       if (spoken) { out.answer = spoken; out.conversational = true; }
       else out.conversational = false;
+    }
+    // Personal memory learning — cheap, synchronous parts only, so
+    // the answer is not delayed. Gemini extraction (slow, optional)
+    // runs after the response, fire-and-forget.
+    const forgetAll = mem.parseForget(req.body.question || '')?.scope === 'all';
+    if (memOn && !forgetAll) {
+      await mem.recordTurn(req.user.id, req.body.question || '', out.answer).catch(() => {});
+      // Pattern learning must not fire on memory commands themselves
+      // ("remember this: always explain code..." is already stored
+      // explicitly — learning it again as a weak inferred pattern
+      // would duplicate it, and a correction sentence would bump the
+      // very pattern it contradicts).
+      if (!mem.isMemoryCommand(req.body.question || '')) {
+        await mem.notePattern(req.user.id, req.body.question || '').catch(() => {});
+      }
+      setImmediate(() => { mem.extractWithGemini(req.user.id, req.body.question || '', out.answer).catch(() => {}); });
     }
     res.json(out);
   } catch (e) {
     res.status(500).json({ answer: 'I could not read the club records just now. Please try again.' });
   }
+});
+
+// ---------- Personal JARVIS memory — the user's OWN data only ----------
+// Every endpoint here scopes to req.user.id. There is no memberId
+// parameter and no role bypass: a faculty member, a lead, or an
+// admin asking for someone else's memory gets only their own —
+// there is simply no route that returns another member's memory.
+router.get('/jarvis/memory', requireAuth, async (req, res) => {
+  const mem = require('./memory');
+  const settings = await mem.getSettings(req.user.id);
+  const memories = await mem.listMemories(req.user.id);
+  const turns = await mem.recentTurns(req.user.id, 10);
+  res.json({
+    settings,
+    memories,
+    turns: turns.map((t) => ({ id: t.id, question: t.question, answer: String(t.answer).slice(0, 300), topic: t.topic, created_at: t.created_at })),
+    counts: { memories: memories.length, turns: turns.length },
+  });
+});
+router.post('/jarvis/memory', requireAuth, async (req, res) => {
+  const mem = require('./memory');
+  const { category, key, value } = req.body || {};
+  if (!value || String(value).trim().length < 4) return res.status(400).json({ error: 'A memory needs a few words' });
+  if (String(value).length > 300) return res.status(400).json({ error: 'Keep a memory to 300 characters' });
+  const stored = await mem.upsertMemory(req.user.id, { category: mem.CATEGORIES.includes(category) ? category : 'explicit', kind: 'explicit', key: (key && /^[a-z0-9_]{2,60}$/.test(key)) ? key : mem.slugKey(value, 4), value: String(value).trim(), confidence: 1.0 });
+  if (stored && stored.refused) return res.status(400).json({ error: `I don't store that — it looks like ${stored.refused}` });
+  res.json({ ok: true, memory: stored });
+});
+router.put('/jarvis/memory/:id', requireAuth, async (req, res) => {
+  const mem = require('./memory');
+  const { value } = req.body || {};
+  if (!value || String(value).trim().length < 4) return res.status(400).json({ error: 'A memory needs a few words' });
+  const row = await db.get('SELECT * FROM jarvis_memories WHERE id=$1 AND member_id=$2', [req.params.id, req.user.id]);
+  if (!row) return res.status(404).json({ error: 'No such memory in your profile' });
+  const reason = mem.sensitiveReason(value);
+  if (reason) return res.status(400).json({ error: `I don't store that — it looks like ${reason}` });
+  await db.query(`UPDATE jarvis_memories SET value=$1, kind='explicit', confidence=1.0, updated_at=$2 WHERE id=$3 AND member_id=$4`,
+    [String(value).trim(), db.nowIso(), req.params.id, req.user.id]);
+  res.json({ ok: true });
+});
+router.delete('/jarvis/memory/:id', requireAuth, async (req, res) => {
+  const mem = require('./memory');
+  const gone = await mem.deleteMemory(req.user.id, req.params.id);
+  if (!gone) return res.status(404).json({ error: 'No such memory in your profile' });
+  res.json({ ok: true, deleted: gone.value });
+});
+router.post('/jarvis/memory/clear', requireAuth, async (req, res) => {
+  const mem = require('./memory');
+  await mem.clearProfile(req.user.id);
+  res.json({ ok: true, message: 'Your personal JARVIS memory and conversation history are deleted. Club records are untouched.' });
+});
+router.post('/jarvis/memory/history/clear', requireAuth, async (req, res) => {
+  const mem = require('./memory');
+  await mem.clearHistory(req.user.id);
+  res.json({ ok: true, message: 'Your conversation history is deleted. Saved personalization memories are kept.' });
+});
+router.post('/jarvis/memory/settings', requireAuth, async (req, res) => {
+  const mem = require('./memory');
+  const next = await mem.updateSettings(req.user.id, {
+    memoryEnabled: req.body.memoryEnabled,
+    personalityEnabled: req.body.personalityEnabled,
+    tempMode: req.body.tempMode,
+  });
+  res.json({ ok: true, settings: next });
 });
 // ---------- time ledger (read) ----------
 router.get('/ledger', requireAuth, async (req, res) => {

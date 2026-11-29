@@ -24,6 +24,7 @@
 //   - Names in the spec (e.g. "Shreyas") are examples only. If a name is
 //     not on the roster, JARVIS says there is no such member.
 const db = require('./db');
+const mem = require('./memory');
 
 const DOMAINS = [
   'Mechanical Design and CAD',
@@ -358,6 +359,68 @@ async function askArc(actor, question) {
   const win = parsePeriod(q);
   const scopeNote = '';
   const visible = visibleMembers(actor, d.members);
+
+  // 0m. Personal memory commands — handled here, before the club
+  // record branches, because they are about THIS user's memory, not
+  // the club records. All of it is scoped to the signed-in user's
+  // own id; nothing here can read or change another member's memory.
+  // When memory is disabled or temporary mode is on, these commands
+  // are answered honestly instead of stored ("memory is off").
+  const memSettings = await mem.getSettings(actor.id).catch(() => ({ memoryEnabled: true, personalityEnabled: true, tempMode: false }));
+  const memOn = memSettings.memoryEnabled && !memSettings.tempMode;
+  if (/\bwhat do you remember (about me|about|of me)\b|\bwhat('s| is) in your memory\b|\bwhat have you (learned|remembered) about me\b/.test(q)) {
+    if (!memOn) return { answer: 'Personal memory is off right now, so I have nothing saved about you. Turn it back on in Settings → Personal JARVIS Memory and I will start learning how you like to work.', nav: nav('settings', 'Open settings', {}) };
+    const mine = await mem.listMemories(actor.id);
+    if (!mine.length) return { answer: `I don't have any personal memories saved about you yet, ${profile.first}. Tell me things like "remember this: always explain the code before the commands" or "keep it short", and I will remember them for next time.`, nav: nav('settings', 'Open settings', {}) };
+    const byCat = {};
+    for (const m of mine) (byCat[m.category] = byCat[m.category] || []).push(m);
+    const parts = Object.entries(byCat).map(([c, items]) => `${c}: ${items.map((x) => x.value).join('; ')}`);
+    return { answer: `Here is what I remember about you, ${profile.first} — ${mine.length} saved item(s). ${parts.join(' ')} You can view, edit or delete any of these in Settings → Personal JARVIS Memory.`, nav: nav('settings', 'Open settings', {}) };
+  }
+  if (memOn) {
+    const forget = mem.parseForget(raw);
+    if (forget) {
+      if (forget.scope === 'all') {
+        await mem.clearProfile(actor.id);
+        return { answer: `Done — I have deleted all of your saved personal memories and conversation history. Your club records (tasks, reports, work) are untouched; only your personal JARVIS memory is gone.`, nav: nav('settings', 'Open settings', {}) };
+      }
+      if (forget.scope === 'latest') {
+        const mine = await mem.listMemories(actor.id);
+        if (!mine.length) return { answer: `I don't have anything saved about that to forget — your personal memory is empty.`, nav: nav('settings', 'Open settings', {}) };
+        const last = mine[0];
+        await mem.deleteMemory(actor.id, last.id);
+        return { answer: `Done — I have forgotten "${last.value}". It is deleted, not just hidden.`, nav: nav('settings', 'Open settings', {}) };
+      }
+      const deleted = await mem.forgetMatching(actor.id, forget.topic);
+      if (!deleted.length) return { answer: `I don't have anything saved about "${forget.topic}" to forget.`, nav: nav('settings', 'Open settings', {}) };
+      return { answer: `Done — I have forgotten ${deleted.length} saved item(s) about "${forget.topic}": ${deleted.map((m) => `"${m.value}"`).join('; ')}. Each one is deleted, not just hidden.`, nav: nav('settings', 'Open settings', {}) };
+    }
+    const correction = mem.parseCorrection(raw);
+    if (correction) {
+      const stored = await mem.upsertMemory(actor.id, { category: correction.category, kind: 'explicit', key: mem.correctionKey(correction.value), value: correction.value, confidence: 1.0 });
+      if (stored && stored.refused) return { answer: `I can't save that — it looks like ${stored.refused}, and I don't store those.`, nav: nav('settings', 'Open settings', {}) };
+      return { answer: `Noted — I have updated what I remember: "${correction.value}". It replaces the older preference it contradicts.`, nav: nav('settings', 'Open settings', {}) };
+    }
+    const explicit = mem.parseExplicitInstruction(raw);
+    if (explicit) {
+      const stored = await mem.upsertMemory(actor.id, { category: explicit.category, kind: 'explicit', key: mem.slugKey(explicit.value, 4), value: explicit.value, confidence: 1.0 });
+      if (stored && stored.refused) return { answer: `I can't save that — it looks like ${stored.refused}, and I don't store those.`, nav: nav('settings', 'Open settings', {}) };
+      return { answer: `Remembered: "${explicit.value}". I will use that from now on — and you can change or delete it any time in Settings → Personal JARVIS Memory.`, nav: nav('settings', 'Open settings', {}) };
+    }
+    // "continue from where we left off with the rover" — retrieve
+    // THIS user's earlier turns and work memories on that topic.
+    // Never pretend to remember what was not saved.
+    if (/\b(continue|pick up|resume)\b/.test(q) || /\bwhere (did )?we left off\b/.test(q) || /\bfrom where we left off\b/.test(q)) {
+      const cont = await mem.findContinuity(actor.id, raw);
+      if (!cont) return { answer: `I don't have anything saved about that to continue from — no earlier conversation or note on that topic in your personal memory. Tell me what you were working on and I will pick it up from there.`, nav: nav('command', 'Open Command Center', {}) };
+      const bits = [];
+      for (const t of cont.turns) bits.push(`Last time you asked "${t.question}" and I answered "${String(t.answer).slice(0, 200)}"`);
+      for (const m of cont.memories) bits.push(`Your note: "${m.value}"`);
+      return { answer: `Picking up where we left off: ${bits.join(' ')} What next?`, nav: nav('command', 'Open Command Center', {}) };
+    }
+  } else if (/\b(remember|forget)\b/.test(q) && !/\bremember (me|my name|who)\b/.test(q)) {
+    return { answer: 'Personal memory is off right now (or this is a temporary conversation), so I am not saving that. Turn memory back on in Settings → Personal JARVIS Memory if you want me to remember it.', nav: nav('settings', 'Open settings', {}) };
+  }
 
   // 0. Attendance — ARC OS has no attendance records at all.
   if (/\battend/.test(q)) {

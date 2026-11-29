@@ -11,10 +11,19 @@
 // fails or times out, this returns null and /api/ask serves the
 // record answer unchanged — voice JARVIS works either way, it just
 // sounds plainer without Gemini.
-const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-2.0-flash';
-const GEMINI_TIMEOUT_MS = 8000;
+const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-3.5-flash';
+// Verified 2026-11-29: gemini-2.0-flash and gemini-2.5-flash return 404
+// NOT_FOUND ("no longer available"); gemini-3.8-flash timed out at 60 s;
+// gemini-3.5-flash answered in ~3 s. gemini-flash-latest also works but
+// timed out once, so the pinned 3.5-flash is the default.
+const GEMINI_TIMEOUT_MS = 25000;
+// Raised 2026-11-29 from 8000: live calls through the connector
+// measured ~20 s and ~31 s the same day (earlier runs were ~3 s),
+// so an 8 s timeout would abort almost every voice rephrase and
+// silently fall back to the plain answer. 25 s gives Gemini a real
+// chance; a still-slower call falls back rather than hanging voice.
 
-function buildPrompt({ question, recordAnswer, firstName, domain }) {
+function buildPrompt({ question, recordAnswer, firstName, domain, persona }) {
   return [
     'You are JARVIS, the voice assistant of the ARC Robotics Club. Rephrase the RECORD ANSWER below into natural spoken English for the user.',
     '',
@@ -25,6 +34,13 @@ function buildPrompt({ question, recordAnswer, firstName, domain }) {
     '4. Keep it short: 2–4 sentences, speakable in one breath each. Address the user by first name once at most.',
     '5. Reply with the rephrased answer ONLY — no preamble, no markdown, no quotes around it.',
     '',
+    // Personal memory / personality for THIS user only. These lines
+    // come from the user's own saved personalization memory (or a
+    // formal-tone instruction for official business) — they shape how
+    // the answer sounds, never what it says. The facts still come
+    // only from the RECORD ANSWER.
+    ...(persona ? ['', 'HOW THIS USER LIKES TO BE SPOKEN TO (style only — never add facts from this):', persona] : []),
+    '',
     `USER: ${firstName || 'member'} (${domain || 'ARC member'}) asked: "${question}"`,
     '',
     'RECORD ANSWER (the whole truth — rephrase this, nothing else):',
@@ -32,10 +48,14 @@ function buildPrompt({ question, recordAnswer, firstName, domain }) {
   ].join('\n');
 }
 
-async function rephraseWithGemini({ question, recordAnswer, firstName, domain }) {
+async function generateText(prompt, { maxTokens = 400, temperature = 0.7 } = {}) {
+  // Generic Gemini call used by the voice rephrase AND by personal
+  // memory extraction. Returns the reply text, or null on no key,
+  // failure, timeout or empty reply. The caller decides what the
+  // prompt may contain — this function adds nothing of its own.
   const key = process.env.GEMINI_API_KEY;
   if (!key) return null;
-  if (!recordAnswer || !String(recordAnswer).trim()) return null;
+  if (!prompt || !String(prompt).trim()) return null;
   try {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), GEMINI_TIMEOUT_MS);
@@ -47,8 +67,8 @@ async function rephraseWithGemini({ question, recordAnswer, firstName, domain })
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            contents: [{ parts: [{ text: buildPrompt({ question, recordAnswer, firstName, domain }) }] }],
-            generationConfig: { temperature: 0.7, maxOutputTokens: 400 },
+            contents: [{ parts: [{ text: prompt }] }],
+            generationConfig: { temperature, maxOutputTokens: maxTokens },
           }),
           signal: ctrl.signal,
         }
@@ -58,14 +78,21 @@ async function rephraseWithGemini({ question, recordAnswer, firstName, domain })
     const data = await res.json().catch(() => null);
     const text = data && data.candidates && data.candidates[0] && data.candidates[0].content
       && data.candidates[0].content.parts && data.candidates[0].content.parts.map((p) => p.text || '').join('').trim();
-    if (!text) return null;
-    // Guard against a runaway reply: it must stay close to the record
-    // answer in length, and never be empty.
-    if (text.length > Math.max(1500, recordAnswer.length * 2 + 200)) return null;
-    return text;
+    return text || null;
   } catch (_) {
     return null;
   }
 }
 
-module.exports = { rephraseWithGemini, buildPrompt, GEMINI_MODEL };
+async function rephraseWithGemini({ question, recordAnswer, firstName, domain, persona }) {
+  if (!recordAnswer || !String(recordAnswer).trim()) return null;
+  const prompt = buildPrompt({ question, recordAnswer, firstName, domain, persona });
+  const text = await generateText(prompt, { maxTokens: 400, temperature: 0.7 });
+  if (!text) return null;
+  // Guard against a runaway reply: it must stay close to the record
+  // answer in length, and never be empty.
+  if (text.length > Math.max(1500, recordAnswer.length * 2 + 200)) return null;
+  return text;
+}
+
+module.exports = { rephraseWithGemini, buildPrompt, generateText, GEMINI_MODEL };

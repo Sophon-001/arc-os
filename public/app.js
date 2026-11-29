@@ -15,7 +15,15 @@ async function api(path, opts = {}) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), 25000);
   try {
-    const res = await fetch('/api' + path, { headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) }, ...opts, body: opts.body ? JSON.stringify(opts.body) : undefined, signal: ctrl.signal });
+    // Send the session token as well as relying on the cookie: the
+    // token is stored in localStorage on login, and if the cookie does
+    // not stick (blocked cookies, embedded context, serverless
+    // Set-Cookie quirks) every data call would 401 "Login required"
+    // and every tab would render with no data. The server accepts the
+    // Bearer token exactly like the cookie, so this is the same
+    // session — just not dependent on the cookie alone.
+    const auth = token() ? { Authorization: 'Bearer ' + token() } : {};
+    const res = await fetch('/api' + path, { headers: { 'Content-Type': 'application/json', ...auth, ...(opts.headers || {}) }, ...opts, body: opts.body ? JSON.stringify(opts.body) : undefined, signal: ctrl.signal });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.error || ('Request failed: ' + res.status));
     return data;
@@ -621,6 +629,61 @@ function renderSettings(v) {
   $('#gh-form').addEventListener('submit', async (ev) => { ev.preventDefault(); try { await api('/github/link-public', { method: 'POST', body: { username: $('#gh-user').value.trim() } }); const r = await api('/github/sync', { method: 'POST', body: {} }); $('#gh-out').textContent = `Linked. Synced ${r.repos} repos, ${r.events} events.`; await refresh(); } catch (e) { $('#gh-out').textContent = e.message; } });
   $('#pw-form').addEventListener('submit', async (ev) => { ev.preventDefault(); try { await api('/auth/change-password', { method: 'POST', body: { current: $('#pw-cur').value, next: $('#pw-new').value } }); $('#pw-out').textContent = 'Changed — sign in again.'; } catch (e) { $('#pw-out').textContent = e.message; } });
   if (isSuper) { $('#firstname-btn').addEventListener('click', async () => { if (!confirm('Set every member\'s temporary password to their first name? Members who already chose a real password are skipped, and your own account is never changed.')) return; try { const r = await api('/admin/first-name-passwords', { method: 'POST', body: {} }); $('#firstname-out').textContent = `Set for ${r.issued.length} member(s).`; } catch (e) { $('#firstname-out').textContent = e.message; } }); api('/admin/accounts').then((r) => { $('#admin-accounts').innerHTML = r.accounts.map((a) => `<p>${esc(a.name)} — ${esc(displayIdentity(a))} · ${a.has_password ? 'password set' : 'no password'} <button data-temp="${a.id}">ISSUE TEMP PASSWORD</button></p>`).join(''); document.querySelectorAll('[data-temp]').forEach((b) => b.addEventListener('click', async () => { const tp = prompt('Temporary password for this member (8+ characters, give it to them privately):'); if (!tp) return; await api('/admin/temp-password', { method: 'POST', body: { memberId: Number(b.dataset.temp), tempPassword: tp } }); alert('Temporary password issued.'); })); }); }
+  // Personal JARVIS Memory — this user's OWN saved personalization.
+  // Nobody else can see it: not members, not leads, not faculty, not
+  // admins. Saved memory (how you like JARVIS to talk and work with
+  // you) and conversation history (recent things you asked) are shown
+  // and cleared separately.
+  // (insertAdjacentHTML, not innerHTML += : the latter would destroy
+  // the event listeners attached above on the settings forms.)
+  v.insertAdjacentHTML('beforeend', `<div class="panel"><h3>PERSONAL JARVIS MEMORY</h3><p class="dim">What JARVIS remembers about how YOU like to work — your preferences, not club records. Only you can see or change this.</p><div id="jarvis-memory">Loading your memory…</div></div>`);
+  renderMemorySection();
+}
+async function renderMemorySection() {
+  const el = $('#jarvis-memory');
+  if (!el) return;
+  let data;
+  try { data = await api('/jarvis/memory'); }
+  catch (e) { el.innerHTML = '<p class="dim">Could not load your memory. Try refreshing the page.</p>'; return; }
+  const s = data.settings || {};
+  const mems = data.memories || [];
+  const turns = data.turns || [];
+  el.innerHTML = `
+  <p><label><input type="checkbox" id="mem-enabled" ${s.memoryEnabled ? 'checked' : ''}> Remember how I like to work (personal memory)</label></p>
+  <p><label><input type="checkbox" id="mem-personality" ${s.personalityEnabled ? 'checked' : ''}> Let JARVIS adapt its tone and style to me</label></p>
+  <p><label><input type="checkbox" id="mem-temp" ${s.tempMode ? 'checked' : ''}> Temporary conversation — while on, nothing from our chats is saved and saved memory is not used</label></p>
+  <span id="mem-settings-out"></span>
+  <h3>SAVED MEMORIES (${mems.length})</h3>
+  ${mems.map((m) => `<p><b>${esc(m.key)}</b> <span class="tag">${esc(m.category)} · ${esc(m.kind)}${m.kind === 'inferred' ? ' · confidence ' + Number(m.confidence).toFixed(2) : ''}</span><br>${esc(m.value)} <button data-mem-edit="${m.id}">EDIT</button> <button data-mem-del="${m.id}">DELETE</button></p>`).join('') || '<p class="dim">Nothing saved yet. Say "remember this: …" to JARVIS, or add one below.</p>'}
+  <form id="mem-add-form"><label>ADD A MEMORY <input id="mem-add-value" placeholder="e.g. always explain the code before the commands" required></label><label>CATEGORY <select id="mem-add-cat"><option value="explicit">Instruction</option><option value="communication">Communication</option><option value="interaction">Interaction style</option><option value="work">Work / project</option></select></label><button>REMEMBER THIS</button> <span id="mem-add-out"></span></form>
+  <h3>CONVERSATION HISTORY (${turns.length} recent)</h3>
+  <p class="dim">Recent things you asked JARVIS — separate from saved memories. Clearing history does not delete your saved memories.</p>
+  ${turns.map((t) => `<p><span class="mono dim">${esc((t.created_at || '').slice(0, 16).replace('T', ' '))}</span> ${esc(t.question)} <span class="dim">— ${esc(t.topic || '')}</span></p>`).join('') || '<p class="dim">No recent conversations.</p>'}
+  <p><button id="mem-clear-history">CLEAR CONVERSATION HISTORY</button> <button id="mem-clear-all">CLEAR MY JARVIS MEMORY</button> <span id="mem-clear-out"></span></p>`;
+  const saveSettings = async () => {
+    try {
+      const r = await api('/jarvis/memory/settings', { method: 'POST', body: { memoryEnabled: $('#mem-enabled').checked, personalityEnabled: $('#mem-personality').checked, tempMode: $('#mem-temp').checked } });
+      $('#mem-settings-out').textContent = r.settings.tempMode ? 'Temporary conversation is ON — nothing will be saved until you turn it off.' : 'Saved.';
+    } catch (e) { $('#mem-settings-out').textContent = e.message; }
+  };
+  $('#mem-enabled').addEventListener('change', saveSettings);
+  $('#mem-personality').addEventListener('change', saveSettings);
+  $('#mem-temp').addEventListener('change', saveSettings);
+  el.querySelectorAll('[data-mem-del]').forEach((b) => b.addEventListener('click', async () => { await api(`/jarvis/memory/${b.dataset.memDel}`, { method: 'DELETE' }); renderMemorySection(); }));
+  el.querySelectorAll('[data-mem-edit]').forEach((b) => b.addEventListener('click', async () => {
+    const cur = mems.find((m) => String(m.id) === String(b.dataset.memEdit));
+    const nv = prompt('Edit this memory:', cur ? cur.value : '');
+    if (!nv) return;
+    try { await api(`/jarvis/memory/${b.dataset.memEdit}`, { method: 'PUT', body: { value: nv } }); } catch (e) { alert(e.message); return; }
+    renderMemorySection();
+  }));
+  $('#mem-add-form').addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    try { await api('/jarvis/memory', { method: 'POST', body: { category: $('#mem-add-cat').value, value: $('#mem-add-value').value } }); $('#mem-add-out').textContent = 'Remembered.'; renderMemorySection(); }
+    catch (e) { $('#mem-add-out').textContent = e.message; }
+  });
+  $('#mem-clear-history').addEventListener('click', async () => { if (!confirm('Delete your recent conversation history? Your saved memories stay.')) return; await api('/jarvis/memory/history/clear', { method: 'POST', body: {} }); $('#mem-clear-out').textContent = 'Conversation history cleared. Saved memories kept.'; renderMemorySection(); });
+  $('#mem-clear-all').addEventListener('click', async () => { if (!confirm('Delete ALL your personal JARVIS memory and conversation history? This cannot be undone. Club records are not affected.')) return; await api('/jarvis/memory/clear', { method: 'POST', body: {} }); $('#mem-clear-out').textContent = 'Your personal JARVIS memory is deleted.'; renderMemorySection(); });
 }
 
 // ---------- command palette ----------

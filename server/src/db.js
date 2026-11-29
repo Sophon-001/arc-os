@@ -252,6 +252,44 @@ async function createSchema() {
       member_id INTEGER NOT NULL REFERENCES members(id), body TEXT, audio_path TEXT,
       duration_seconds INTEGER, created_at TEXT NOT NULL
     )`,
+    // Personal JARVIS memory — per-user, isolated by member_id. Club
+    // operational records and personal conversational memory are
+    // separate systems: nothing here is visible to any other member,
+    // not even to faculty, leads or admins (enforced in memory.js by
+    // always scoping to the authenticated user's own id).
+    // jarvis_memories: durable personalization items. category is one
+    // of communication | interaction | work | explicit. kind is
+    // explicit (the user said it) or inferred (a repeated pattern).
+    // Explicit instructions always win over inferred ones.
+    `CREATE TABLE IF NOT EXISTS jarvis_memories (
+      id ${id}, member_id INTEGER NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+      category TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'inferred',
+      key TEXT NOT NULL, value TEXT NOT NULL,
+      confidence REAL NOT NULL DEFAULT 0.5,
+      status TEXT NOT NULL DEFAULT 'active',
+      created_at TEXT NOT NULL, updated_at TEXT, last_used_at TEXT,
+      use_count INTEGER NOT NULL DEFAULT 0
+    )`,
+    // jarvis_settings: the user's own memory controls. Defaults are
+    // memory on, personality on, temporary mode off.
+    `CREATE TABLE IF NOT EXISTS jarvis_settings (
+      member_id INTEGER PRIMARY KEY REFERENCES members(id) ON DELETE CASCADE,
+      memory_enabled INTEGER NOT NULL DEFAULT 1,
+      personality_enabled INTEGER NOT NULL DEFAULT 1,
+      temp_mode INTEGER NOT NULL DEFAULT 0,
+      updated_at TEXT
+    )`,
+    // jarvis_turns: short conversation history (question + answer +
+    // topic keywords), kept ONLY so JARVIS can continue a thread
+    // ("continue from where we left off with the rover"). This is
+    // history, not saved personalization memory — it is shown and
+    // cleared separately in Settings, capped at 30 turns per user,
+    // and never fed whole into a Gemini call.
+    `CREATE TABLE IF NOT EXISTS jarvis_turns (
+      id ${id}, member_id INTEGER NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+      question TEXT NOT NULL, answer TEXT NOT NULL, topic TEXT,
+      created_at TEXT NOT NULL
+    )`,
   ];
   if (isPg) {
     // Postgres: fix the SQLite-only datetime() default in members.

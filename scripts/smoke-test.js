@@ -247,21 +247,27 @@ function check(name, cond, extra) {
   check('jarvis: "how many tasks" counts tasks, not members', /3 task\(s\) recorded/.test(aTasksCount.answer), aTasksCount.answer);
   const aArcWork = await askQ('ARC, open my work', H2);
   check('jarvis: spoken "ARC, open my work" works — wake word stripped server-side too', aArcWork.direct === true && aArcWork.nav && aArcWork.nav.tab === 'mywork', aArcWork.answer);
-  // Gemini conversational layer (voice only): with no GEMINI_API_KEY
-  // set, a voice question must return the grounded record answer
-  // unchanged (conversational: false) — voice JARVIS works either
-  // way, it just sounds plainer without Gemini.
+  // Gemini conversational layer (voice only): voice answers go
+  // through Gemini when a key is present; with no key they return
+  // the grounded record answer unchanged (conversational: false).
+  // Typed questions never go through Gemini. Navigation is never
+  // touched by the rephrase.
+  const gemini = require('../server/src/gemini');
+  check('voice: Gemini default model is gemini-3.5-flash (2.0-flash is retired)', gemini.GEMINI_MODEL === 'gemini-3.5-flash', gemini.GEMINI_MODEL);
   const aVoiceFlag = await req('/api/ask', { method: 'POST', headers: H2, body: { question: 'open my work', voice: true } });
-  check('voice: voice:true without a Gemini key returns the record answer unchanged', aVoiceFlag.direct === true && aVoiceFlag.nav && aVoiceFlag.nav.tab === 'mywork' && aVoiceFlag.conversational === false && /opening your work/i.test(aVoiceFlag.answer), aVoiceFlag.answer);
   if (!process.env.GEMINI_API_KEY) {
-    const gemini = require('../server/src/gemini');
+    check('voice: voice:true without a Gemini key returns the record answer unchanged', aVoiceFlag.direct === true && aVoiceFlag.nav && aVoiceFlag.nav.tab === 'mywork' && aVoiceFlag.conversational === false && /opening your work/i.test(aVoiceFlag.answer), aVoiceFlag.answer);
     const gNull = await gemini.rephraseWithGemini({ question: 'open my work', recordAnswer: 'Opening your work.', firstName: 'Anurag', domain: 'Perception' });
     check('voice: Gemini rephrase returns null with no API key (graceful fallback)', gNull === null, String(gNull));
     const prompt = gemini.buildPrompt({ question: 'who is the admin', recordAnswer: 'The admin is Lakshmi Saunshi.', firstName: 'Lakshmi', domain: 'Drones and Autonomous Navigation' });
     check('voice: Gemini prompt forbids invented facts and carries the record answer verbatim', /Do not add any fact/.test(prompt) && prompt.includes('The admin is Lakshmi Saunshi.') && /Never joke about missed deadlines/.test(prompt), prompt.slice(0, 200));
   } else {
-    console.log('SKIP  voice: Gemini no-key checks — GEMINI_API_KEY is set in this environment');
+    check('voice: voice:true with a Gemini key returns a Gemini rephrase, nav untouched', aVoiceFlag.direct === true && aVoiceFlag.nav && aVoiceFlag.nav.tab === 'mywork' && aVoiceFlag.conversational === true && /opening your work/i.test(aVoiceFlag.answer), aVoiceFlag.answer);
+    const spoken = await gemini.rephraseWithGemini({ question: 'how many active members are in ARC?', recordAnswer: 'There are 20 active members in ARC. Leads: 10. Faculty: 1. Mentors: 1.', firstName: 'Lakshmi', domain: 'Drones and Autonomous Navigation' });
+    check('voice: Gemini live rephrase preserves every fact', typeof spoken === 'string' && /20/.test(spoken) && /10/.test(spoken) && /1/.test(spoken) && /Lakshmi/.test(spoken), spoken);
   }
+  const aTypedFlag = await askQ('how many active members are in ARC?', H2);
+  check('voice: typed ASK stays DB-only, never conversational', aTypedFlag.conversational === undefined, JSON.stringify(aTypedFlag.conversational));
   const aArcCount = await askQ('ARC, how many active members are in ARC?', H2);
   check('jarvis: spoken "ARC, how many members" answers from records', /20 active members/.test(aArcCount.answer), aArcCount.answer);
   const aBrief = await askQ('brief me', H2);
@@ -330,6 +336,85 @@ function check(name, cond, extra) {
   check('frontend: voice bar has a visible mic result line', indexHtml2.includes('id="mic-result"'));
   check('frontend: first-name temp button + endpoint in Settings', appJs.includes('firstname-btn') && appJs.includes('SET FIRST-NAME TEMP PASSWORDS FOR ALL') && appJs.includes('/admin/first-name-passwords'));
   check('frontend: no "Super Admin" label in served app.js', !appJs.includes('Super Admin'));
+  // Personal JARVIS memory — per-user, isolated, correctable.
+  const memOf = async (headers) => req('/api/jarvis/memory', { headers });
+  const memLax0 = await memOf(H);
+  check('memory: Lax starts with no saved memories, memory on by default', memLax0.settings.memoryEnabled === true && Array.isArray(memLax0.memories) && memLax0.memories.length === 0, JSON.stringify(memLax0.settings));
+  const remember = await askQ('remember this: always explain the code before the commands', H);
+  check('memory: explicit "remember this" is stored and confirmed', /Remembered/.test(remember.answer) && /explain the code before the commands/.test(remember.answer), remember.answer);
+  const memLax1 = await memOf(H);
+  check('memory: explicit item visible in own profile', memLax1.memories.some((m) => m.kind === 'explicit' && /explain the code/.test(m.value)), JSON.stringify(memLax1.memories));
+  const memAnurag = await memOf(H2);
+  check('memory: ISOLATION — Anurag cannot see Lax\'s memory', Array.isArray(memAnurag.memories) && memAnurag.memories.length === 0, JSON.stringify(memAnurag.memories));
+  const laxMemId = memLax1.memories[0] && memLax1.memories[0].id;
+  const stealDel = await req(`/api/jarvis/memory/${laxMemId}`, { method: 'DELETE', headers: H2 });
+  check('memory: ISOLATION — Anurag cannot delete Lax\'s memory (404)', stealDel.status === 404, JSON.stringify(stealDel));
+  const stealEdit = await req(`/api/jarvis/memory/${laxMemId}`, { method: 'PUT', headers: H2, body: { value: 'Hacked preference' } });
+  check('memory: ISOLATION — Anurag cannot edit Lax\'s memory (404)', stealEdit.status === 404, JSON.stringify(stealEdit));
+  const memLaxStill = await memOf(H);
+  check('memory: Lax\'s memory intact after Anurag\'s attempts', memLaxStill.memories.some((m) => /explain the code/.test(m.value)), JSON.stringify(memLaxStill.memories));
+  // Inferred pattern: "keep it short" repeated gains confidence.
+  await askQ('keep it short', H);
+  await askQ('keep it short please', H);
+  const memLax2 = await memOf(H);
+  const shortMem = memLax2.memories.find((m) => m.key === 'answer_length');
+  check('memory: repeated pattern becomes an inferred memory, confidence grows with repetition',
+    !!shortMem && shortMem.kind === 'inferred' && Number(shortMem.confidence) >= 0.5, JSON.stringify(shortMem));
+  // Correction supersedes the inferred pattern.
+  const correct = await askQ("I don't actually like short answers for engineering topics", H);
+  check('memory: correction is accepted and confirmed (negation kept, not flipped)', /updated what I remember|Noted/.test(correct.answer) && /Does not like short answers for engineering/.test((await memOf(H)).memories.map((m) => m.value).join(' ')), correct.answer);
+  const memLax3 = await memOf(H);
+  check('memory: correction supersedes the old short-answers pattern',
+    memLax3.memories.some((m) => m.kind === 'explicit' && /Does not like short answers for engineering/.test(m.value)) && !memLax3.memories.some((m) => m.key === 'answer_length' && m.kind === 'inferred' && /short, brief/.test(m.value)), JSON.stringify(memLax3.memories));
+  // Sensitive content is refused, never stored.
+  const sensitive = await askQ('remember this: my password is hunter2secret', H);
+  check('memory: sensitive content refused, not stored', /can.t save|don.t store/.test(sensitive.answer), sensitive.answer);
+  const memLax4 = await memOf(H);
+  check('memory: no password in stored memories', !JSON.stringify(memLax4.memories).includes('hunter2secret'), JSON.stringify(memLax4.memories));
+  // Continuity: a turn about the rover is retrievable later.
+  await askQ('what should I do for the rover navigation stack today', H);
+  const cont = await askQ('continue from where we left off with the rover', H);
+  check('memory: continuity retrieves the rover thread', /rover/i.test(cont.answer) && /Picking up where we left off/.test(cont.answer), cont.answer);
+  const contNone = await askQ('continue from where we left off with the submarine', H);
+  check('memory: continuity never pretends to remember what was not saved', /don.t have anything saved/.test(contNone.answer), contNone.answer);
+  // "What do you remember about me" answers from own memory only.
+  const whatRem = await askQ('what do you remember about me', H);
+  check('memory: "what do you remember about me" lists own memories', /explain the code before the commands/.test(whatRem.answer), whatRem.answer);
+  // Forget flow: deletion confirmed only after it succeeds.
+  const forget = await askQ('forget what I told you about code explanations', H);
+  check('memory: forget deletes and confirms', /forgotten/.test(forget.answer) && /explain the code/.test(forget.answer), forget.answer);
+  const memLax5 = await memOf(H);
+  check('memory: forgotten item is gone from the profile', !memLax5.memories.some((m) => /explain the code/.test(m.value)), JSON.stringify(memLax5.memories));
+  const forgetNone = await askQ('forget what I told you about quantum flux capacitors', H);
+  check('memory: forget with nothing saved says so honestly', /don.t have anything saved/.test(forgetNone.answer), forgetNone.answer);
+  // Temp mode: nothing is stored while it is on.
+  const turnsBefore = (await memOf(H)).turns.length;
+  await req('/api/jarvis/memory/settings', { method: 'POST', headers: H, body: { tempMode: true } });
+  await askQ('temp mode test question about the rover', H);
+  const memTemp = await memOf(H);
+  check('memory: temporary mode stores no turns', memTemp.turns.length === turnsBefore, `before=${turnsBefore} after=${memTemp.turns.length}`);
+  await req('/api/jarvis/memory/settings', { method: 'POST', headers: H, body: { tempMode: false } });
+  // Memory off: asking stores nothing.
+  await req('/api/jarvis/memory/settings', { method: 'POST', headers: H, body: { memoryEnabled: false } });
+  const turnsOffBefore = (await memOf(H)).turns.length;
+  await askQ('memory off test question', H);
+  const memOff = await memOf(H);
+  check('memory: memory-off stores no turns', memOff.turns.length === turnsOffBefore, `before=${turnsOffBefore} after=${memOff.turns.length}`);
+  await req('/api/jarvis/memory/settings', { method: 'POST', headers: H, body: { memoryEnabled: true } });
+  // Controls: edit, delete, clear history (keeps memories), clear all.
+  const addMem = await req('/api/jarvis/memory', { method: 'POST', headers: H, body: { category: 'communication', value: 'Test memory to edit and delete' } });
+  check('memory: add via API stores an explicit memory', addMem.ok === true && addMem.memory && addMem.memory.kind === 'explicit', JSON.stringify(addMem));
+  const editMem = await req(`/api/jarvis/memory/${addMem.memory.id}`, { method: 'PUT', headers: H, body: { value: 'Test memory edited' } });
+  check('memory: edit own memory works', editMem.ok === true, JSON.stringify(editMem));
+  const delMem = await req(`/api/jarvis/memory/${addMem.memory.id}`, { method: 'DELETE', headers: H });
+  check('memory: delete own memory works', delMem.ok === true, JSON.stringify(delMem));
+  const histClear = await req('/api/jarvis/memory/history/clear', { method: 'POST', headers: H, body: {} });
+  const memAfterHist = await memOf(H);
+  check('memory: clearing history keeps saved memories', histClear.ok === true && memAfterHist.turns.length === 0 && memAfterHist.memories.length > 0, `turns=${memAfterHist.turns.length} memories=${memAfterHist.memories.length}`);
+  const clearAll = await req('/api/jarvis/memory/clear', { method: 'POST', headers: H, body: {} });
+  const memAfterClear = await memOf(H);
+  check('memory: clear profile deletes memories and history', clearAll.ok === true && memAfterClear.memories.length === 0 && memAfterClear.turns.length === 0, JSON.stringify(memAfterClear));
+  check('frontend: Personal JARVIS Memory section in Settings', appJs.includes('PERSONAL JARVIS MEMORY') && appJs.includes('/jarvis/memory') && appJs.includes('Temporary conversation'));
   console.log('\n' + out.split('\n').slice(0, 5).join('\n'));
   server.kill();
   process.exit(process.exitCode || 0);

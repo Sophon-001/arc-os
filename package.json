@@ -16,7 +16,7 @@
     "dev": "node server/src/index.js",
     "seed": "node scripts/seed.js",
     "start": "node server/src/index.js",
-    "test": "node scripts/smoke-test.js",
+    "test": "node scripts/smoke-test.js && node scripts/memory-gemini-test.js",
     "test:vercel": "node scripts/vercel-smoke-test.js"
   },
   "type": "commonjs",
