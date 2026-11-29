@@ -93,16 +93,31 @@ not shown as labels in the app.)
   (Sophon-001 / Lax, Chidanand26 / Chidanand26/ARC-club, verified).
   OAuth honestly reports NOT CONFIGURED until an admin registers a
   GitHub OAuth App (client ID only — the secret is never stored here).
+  No GitHub password is ever asked for: a username being linked is
+  not a sync — public repos and activity only appear after someone
+  taps SYNC GITHUB (Members tab) or LINK & SYNC (Settings). The header
+  shows the honest count (e.g. "2 OF 2 SYNCED"); "0 OF 2 SYNCED" means
+  "not synced yet", not "not connected". Unauthenticated GitHub API is
+  60 requests/hour per egress IP (Vercel's IPs are shared, so a sync
+  can 403 at busy times) — an optional `GITHUB_TOKEN` env var (a
+  read-only personal access token, public repos only) raises that to
+  5,000/hour; the app never needs it to work, and no token is ever
+  stored in code.
   GitHub activity is never converted into engineering hours.
 - Time Ledger (manually logged hours only), lab reservations
   (conflict-rejecting), voice messages on tasks, member photos.
 - Mission Control add-on (Members & Leads only): a MISSION CONTROL tab
-  embeds/links Chidanand's live ARC-club site
-  (https://chidanand26.github.io/ARC-club/ — 8 core learning paths,
-  7 domain tracks, MicroDuck 8-week roadmap, domain teams, daily log
-  and semester plan). Gated server-side at GET /api/mission-control:
-  Members and Leads allowed, Faculty and Mentor get 403 and never see
-  the tab. ARC OS does not copy that site's content or its login.
+  shows the signed-in user's OWN domain learning only — the server
+  fetches Chidanand's live ARC-club data
+  (https://chidanand26.github.io/ARC-club/data.json) and returns only
+  that domain's learning path, plus the 8 core paths shared by every
+  member. The full club site is linked (labelled as all domains), never
+  embedded, because its iframe would show every domain at once. Teams,
+  members and everybody's work stay visible to everyone — learning is
+  the one thing personalised by domain. Gated server-side at
+  GET /api/mission-control: Members and Leads allowed, Faculty and
+  Mentor get 403 and never see the tab. ARC OS does not copy that
+  site's content or its login.
 - JARVIS voice: Brief me, Talk to ARC (listen → spoken reply in one
   locked en-GB JARVIS voice), Test Microphone with a live level
   meter, honest embedded-panel / permission errors. **Mic testing
@@ -113,18 +128,33 @@ not shown as labels in the app.)
 ## JARVIS — Club Data Intelligence + hands-free "ARC" wake word
 
 JARVIS answers from the real club database only (server `server/src/jarvis.js`,
-endpoint `POST /api/ask`). It covers members/roles/domains, projects, tasks by
+endpoint `POST /api/ask`). JARVIS is the voice assistant — the voice path is
+primary: spoken commands (wake word "ARC" or Talk to ARC) and typed questions
+go through the SAME engine, with the same record-first answers and the same
+direct-navigation actions. There are no canned voice replies. It covers
+members/roles/domains, projects, tasks by
 status (assigned / started / reported / submitted / reviewed / approved /
 completed — submitted is never counted as approved), the work-time ledger,
 reports and evidence, lead feedback, announcements, meetings, decisions,
-component requests, procurement, Passport contributions, GitHub activity
+component requests and procurement (list questions are club-wide unless
+the user says "my"; "who is the admin?" is answered from the member
+roles). JARVIS knows the person it is talking to: it greets them by
+first name, in their domain, and refers to their real tasks, hours and
+contributions — playful and encouraging, never mocking, and never
+inventing a fact. It remembers the last person talked about within a
+conversation ("what about him?"), in-process only. A question it cannot
+map to a record says what it could not find; the generic briefing is
+only ever the answer to "brief me" / "what's happening".
+Passport contributions, GitHub activity
 (evidence only — never hours), and Mission Control. Every answer about a
 specific record returns a navigation action (`nav`) that opens the exact
 tab/record with the member, date range, project and status filters applied;
-"open / show / take me to" navigates directly. Permissions are enforced
-server-side: a member sees their own records and their domain; a lead sees
-their team/project; faculty and mentors see club-wide records within their
-role. JARVIS never invents what is not recorded:
+"open / show / take me to" navigates directly — a command navigates
+first and says what it opened, and never falls through to a generic
+briefing. Permissions are enforced server-side. Teams, members and
+everybody's work are visible to everyone (Lax, 2026-11-29); only
+learning (Mission Control) is personalised by domain. JARVIS never
+invents what is not recorded:
 
 - There is **no attendance module** in ARC OS, so attendance questions are
   answered "not recorded" — no rankings or percentages are ever made up.
@@ -139,7 +169,33 @@ Hands-free wake word: say **"ARC"** while ARC OS is open and hands-free mode
 is on (HANDS-FREE button in the voice bar). JARVIS replies "I'm listening.",
 takes the command, answers by voice, and returns to standby; follow-ups work
 for 10 seconds without repeating the wake word. INTERRUPT stops a spoken
-reply. The wake word is detected on-device in the browser tab via the Web
+reply. When hands-free is OFF, saying "ARC" does nothing — the voice bar
+says so plainly — and the manual Talk button still works (it also strips a
+leading "ARC" from what it hears). A spoken command navigates immediately
+("open my work" opens My Work at once) instead of waiting for the spoken
+reply to finish. Microphone feedback: TEST MICROPHONE measures for 8 s and
+then reports a verdict ("Microphone working — I heard audio" or "No audio
+detected…"); while LISTENING, if nothing is heard within 8–10 s, the voice
+bar says so instead of sitting silent on a flat mic level. Recognition
+errors name the cause (permission refused / no microphone found / no speech
+detected / speech service unreachable). Tabs: every tab shows LOADING at
+once (the first load can take 10–15 s while the live host wakes up), and
+every API call times out after 25 s with a real error panel instead of a
+silent blank.
+
+Gemini conversational layer (voice only): when a question comes from voice
+(wake word "ARC" or TALK TO ARC), the server sends the finished,
+record-grounded answer to Gemini (`server/src/gemini.js`) to rephrase it
+into natural, warm, playful spoken JARVIS English — Gemini never generates
+facts, it only rephrases what `jarvis.js` already computed from the
+records, and navigation is never touched. It needs a `GEMINI_API_KEY`
+environment variable (a Google AI Studio key — free tier; set it in the
+Vercel dashboard → Settings → Environment Variables, then redeploy).
+With no key, or if the call fails or times out (8 s), the record answer
+is spoken unchanged — voice JARVIS works either way, it just sounds
+plainer without Gemini. Typed questions never go through Gemini.
+
+The wake word is detected on-device in the browser tab via the Web
 Speech API (the same route ARC OS already uses for Talk to ARC) — no
 background audio is stored or uploaded, and nothing is recorded before the
 wake word. Honest limits: the browser's speech recognition sends audio to

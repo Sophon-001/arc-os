@@ -7,10 +7,22 @@ let me = null, state = null, comm = null, work = null, portal = 'leads';
 let voiceOn = true, speaking = false, listening = false, recog = null;
 
 async function api(path, opts = {}) {
-  const res = await fetch('/api' + path, { headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) }, ...opts, body: opts.body ? JSON.stringify(opts.body) : undefined });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || ('Request failed: ' + res.status));
-  return data;
+  // A hung request must fail instead of hanging a tab forever: on the
+  // live host the first call can take 10–15 s (serverless cold start +
+  // database wake), and a request that never returns left panels blank
+  // with no feedback. 25 s is generous for a cold start and still
+  // fails fast enough to show a real error panel.
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 25000);
+  try {
+    const res = await fetch('/api' + path, { headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) }, ...opts, body: opts.body ? JSON.stringify(opts.body) : undefined, signal: ctrl.signal });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || ('Request failed: ' + res.status));
+    return data;
+  } catch (e) {
+    if (e.name === 'AbortError') throw new Error('The server took too long to respond — it may be waking up. Try again.');
+    throw e;
+  } finally { clearTimeout(timer); }
 }
 function token() { return localStorage.getItem('arc_token') || ''; }
 
@@ -52,11 +64,23 @@ function detectWakeWord(text) {
   if (!m) return null;
   return { command: (m[2] || '').trim() };
 }
-let handsFree = false, hfState = 'off', hfRecog = null, hfFollowupUntil = 0, hfPausedByHidden = false;
+let handsFree = false, hfState = 'off', hfRecog = null, hfFollowupUntil = 0, hfPausedByHidden = false, hfWatchdog = null, hfLastHeardAt = 0;
+function hfHeardNow() { hfLastHeardAt = Date.now(); const n = $('#hf-note'); if (n && hfState === 'listening') n.textContent = 'Hands-free is ON — JARVIS is LISTENING.'; }
 function setHfState(s, label) {
   hfState = s;
+  if (s === 'listening') hfLastHeardAt = Date.now(); // fresh 10 s grace before the flat-mic hint can fire
   const el = $('#hf-state'); if (el) { el.hidden = false; el.textContent = 'HANDS-FREE: ' + (label || s.toUpperCase()); }
   const btn = $('#handsfree-btn'); if (btn) btn.textContent = 'HANDS-FREE: ' + (handsFree ? 'ON' : 'OFF');
+  // Say plainly what hands-free does right now — when it is OFF,
+  // saying "ARC" does nothing, and the note must say so.
+  const note = $('#hf-note');
+  if (note) note.textContent = s === 'off'
+    ? 'Hands-free is OFF — tap HANDS-FREE to turn it on, then say "ARC". Saying ARC now will not wake JARVIS; use the TALK TO ARC button instead.'
+    : s === 'standby'
+      ? 'Hands-free is ON — say "ARC" to wake JARVIS. Say "ARC" again after it finishes, or keep talking within 10 seconds.'
+      : s === 'paused'
+        ? 'Hands-free is PAUSED — the page was hidden or listening was paused. It resumes when the page is active again.'
+        : 'Hands-free is ON — JARVIS is ' + (label || s) + '.';
 }
 function hfStartRecognizer() {
   const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
@@ -65,6 +89,7 @@ function hfStartRecognizer() {
   hfRecog = new SR(); hfRecog.lang = 'en-GB'; hfRecog.continuous = true; hfRecog.interimResults = true;
   hfRecog.onresult = (ev) => {
     if (!handsFree || hfState === 'off' || hfState === 'paused') return;
+    hfHeardNow(); // any transcript means the mic is actually hearing
     if (speaking) return; // do not hear our own voice back
     const text = Array.from(ev.results).map((r) => r[0].transcript).join(' ');
     const last = ev.results[ev.results.length - 1];
@@ -90,22 +115,34 @@ function hfStartRecognizer() {
   };
   hfRecog.onend = () => { if (handsFree && hfState !== 'off' && hfState !== 'paused') { try { hfRecog.start(); } catch (_) {} } };
   hfRecog.onerror = (ev) => {
+    if (ev.error === 'aborted') return;
+    const e = $('#mic-error');
     if (ev.error === 'not-allowed' || ev.error === 'service-not-allowed') {
-      const e = $('#mic-error'); e.hidden = false; e.textContent = 'Hands-free needs microphone permission. Allow the microphone in your browser settings, then try again.';
+      e.hidden = false; e.textContent = 'Hands-free needs microphone permission. Allow the microphone in your browser settings, then try again.';
       disableHandsFree();
+    } else if (ev.error === 'audio-capture') {
+      e.hidden = false; e.textContent = 'Hands-free could not find a microphone. Plug in or enable a microphone, then turn hands-free on again.';
+      disableHandsFree();
+    } else if (ev.error === 'network') {
+      e.hidden = false; e.textContent = 'The speech service could not be reached. Check your connection — hands-free stays on and will retry.';
     }
+    // 'no-speech' is normal silence while waiting for the wake word:
+    // no message, no disable — the watchdog below covers a flat mic.
   };
   try { hfRecog.start(); return true; } catch (_) { return false; }
 }
 async function hfHandleCommand(text) {
   setHfState('processing', 'PROCESSING');
   hfFollowupUntil = 0;
-  const r = await api('/ask', { method: 'POST', body: { question: text } }).catch(() => null);
+  const r = await api('/ask', { method: 'POST', body: { question: text, voice: true } }).catch(() => null);
   const reply = r ? r.answer : 'I did not catch that. Please try again.';
   showAskAnswer($('#jarvis-answer'), r);
+  // A direct command ("open my work") navigates NOW, before the spoken
+  // reply finishes — waiting for speech to end first made it look as
+  // if the command had been ignored.
+  if (r && r.direct && r.nav) navigateTo(r.nav);
   speak(reply, () => {
     if (!handsFree) return;
-    if (r && r.direct && r.nav) navigateTo(r.nav);
     // Follow-up window: the next command needs no wake word.
     hfFollowupUntil = Date.now() + 10000;
     setHfState('standby', 'STANDBY — SAY "ARC"');
@@ -125,10 +162,24 @@ async function enableHandsFree() {
   handsFree = true; hfPausedByHidden = false;
   setHfState('standby', 'STANDBY — SAY "ARC"');
   if (!hfStartRecognizer()) { disableHandsFree(); return; }
+  // Flat-mic watchdog: after the wake word, JARVIS sits on LISTENING
+  // while it waits for the command. The live check showed it stuck
+  // there for 20 s with a flat mic level and no feedback at all. If
+  // nothing is heard within 10 s of entering LISTENING, say so in the
+  // note instead of staying silent. STANDBY is exempt — waiting
+  // quietly for "ARC" is its normal state.
+  if (hfWatchdog) clearInterval(hfWatchdog);
+  hfWatchdog = setInterval(() => {
+    if (handsFree && hfState === 'listening' && Date.now() - hfLastHeardAt > 10000) {
+      const n = $('#hf-note');
+      if (n) n.textContent = "Listening, but I haven't heard anything yet — speak now, or check that your microphone is on and selected in Chrome. If the mic level stays flat, use TEST MICROPHONE to check it.";
+    }
+  }, 2000);
   speak('Hands-free on. Say ARC when you need me.');
 }
 function disableHandsFree() {
   handsFree = false; hfFollowupUntil = 0;
+  if (hfWatchdog) { clearInterval(hfWatchdog); hfWatchdog = null; }
   try { if (hfRecog) hfRecog.stop(); } catch (_) {}
   stopSpeak();
   setHfState('off', 'OFF');
@@ -144,6 +195,7 @@ document.addEventListener('visibilitychange', () => {
 });
 async function testMicrophone() {
   const err = $('#mic-error'); err.hidden = true;
+  const result = $('#mic-result'); result.hidden = true; result.textContent = '';
   const embedded = window.top !== window.self;
   try {
     const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
@@ -151,48 +203,95 @@ async function testMicrophone() {
     const ctx = new (window.AudioContext || window.webkitAudioContext)();
     const src = ctx.createMediaStreamSource(stream); const an = ctx.createAnalyser(); src.connect(an);
     const buf = new Uint8Array(an.fftSize);
-    const tick = () => { an.getByteTimeDomainData(buf); let peak = 0; for (const b of buf) peak = Math.max(peak, Math.abs(b - 128)); $('#mic-meter').textContent = '▁▃▅▇'.repeat(1).slice(0, 1) + '█'.repeat(Math.min(5, Math.round(peak / 12))) || '▁'; if (stream.active) requestAnimationFrame(tick); };
+    // Measure the loudest audio seen over the test window, so the
+    // result is a verdict, not a silent meter: the live check showed
+    // the meter sitting flat for 20 s with no message at all.
+    let peakSeen = 0;
+    const tick = () => {
+      an.getByteTimeDomainData(buf);
+      let peak = 0; for (const b of buf) peak = Math.max(peak, Math.abs(b - 128));
+      peakSeen = Math.max(peakSeen, peak);
+      const level = Math.min(5, Math.round(peak / 12));
+      $('#mic-meter').textContent = '█'.repeat(level) || '▁';
+      if (stream.active) requestAnimationFrame(tick);
+    };
     tick();
-    err.hidden = true;
-    speak('Microphone is working. You can talk to ARC now.');
-    setTimeout(() => stream.getTracks().forEach((t) => t.stop()), 8000);
+    result.hidden = false;
+    result.textContent = 'Microphone test running — speak now, I am measuring for 8 seconds…';
+    setTimeout(() => {
+      stream.getTracks().forEach((t) => t.stop());
+      // Silence reads ~0–2, normal speech reads well above 10.
+      result.textContent = peakSeen >= 8
+        ? `Microphone working — I heard audio (peak level ${Math.min(5, Math.round(peakSeen / 12))}/5). You can talk to ARC now.`
+        : 'No audio detected in 8 seconds — your microphone may be muted, unplugged, or not the one Chrome is using. Check the microphone permission for this site and the mic chosen in Chrome settings, then test again.';
+      if (peakSeen >= 8) speak('Microphone is working. You can talk to ARC now.');
+    }, 8000);
   } catch (e) {
     err.hidden = false;
     err.textContent = embedded ? 'Microphone access was refused. Open this site in a full Chrome tab, not the embedded panel.' : 'Microphone access was refused. Allow the microphone in your browser settings, then try again.';
   }
 }
+let talkWatchdog = null, talkLastHeardAt = 0;
+function stopTalkWatchdog() { if (talkWatchdog) { clearInterval(talkWatchdog); talkWatchdog = null; } }
 function startListening() {
   const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
   if (!SR) { const e = $('#mic-error'); e.hidden = false; e.textContent = 'Speech recognition is not supported in this browser — type your command in the Ctrl+K palette instead.'; return; }
   if (listening) { recog.stop(); return; }
   recog = new SR(); recog.lang = 'en-GB'; recog.interimResults = true;
+  talkLastHeardAt = Date.now();
+  const result = $('#mic-result'); result.hidden = false; result.textContent = 'Listening… speak now.';
   recog.onresult = (ev) => {
+    talkLastHeardAt = Date.now();
+    result.hidden = true;
     const text = Array.from(ev.results).map((r) => r[0].transcript).join('');
     $('#heard').hidden = false; $('#heard').textContent = 'HEARD: ' + text;
     if (ev.results[ev.results.length - 1].isFinal) handleVoiceCommand(text);
   };
-  recog.onend = () => { listening = false; $('#talk-btn').textContent = '🎙 TALK TO ARC'; };
-  recog.onerror = (ev) => { const e = $('#mic-error'); e.hidden = false; e.textContent = 'Microphone could not be used — check the browser microphone permission, then try again.'; };
+  recog.onend = () => { listening = false; stopTalkWatchdog(); $('#talk-btn').textContent = '🎙 TALK TO ARC'; };
+  recog.onerror = (ev) => {
+    stopTalkWatchdog();
+    const e = $('#mic-error'); e.hidden = false;
+    e.textContent = ev.error === 'not-allowed' || ev.error === 'service-not-allowed'
+      ? 'Microphone permission was refused. Allow the microphone for this site in Chrome settings, then try again.'
+      : ev.error === 'audio-capture'
+        ? 'No microphone was found. Plug in or enable a microphone, then try again.'
+        : ev.error === 'network'
+          ? 'The speech service could not be reached. Check your connection, then try again.'
+          : ev.error === 'no-speech'
+            ? 'No speech was detected. Speak clearly into the microphone, then try again.'
+            : 'Microphone could not be used — check the browser microphone permission, then try again.';
+  };
+  // Never sit on LISTENING with a flat mic and no feedback: the live
+  // check showed exactly that for 20 s. If nothing is heard within
+  // 8 s, say so plainly instead of staying silent.
+  talkWatchdog = setInterval(() => {
+    if (listening && Date.now() - talkLastHeardAt > 8000) {
+      result.hidden = false;
+      result.textContent = "Listening, but I haven't heard anything yet — speak now, or check that your microphone is on and selected in Chrome.";
+    }
+  }, 2000);
   recog.start(); listening = true; $('#talk-btn').textContent = '■ STOP LISTENING';
 }
 async function handleVoiceCommand(text) {
-  const t = text.toLowerCase();
-  let reply = '';
-  if (/brief/.test(t)) { reply = await briefText(); }
-  else if (/mission|learning path/.test(t)) { if (canMissionControl(me)) { showTab('mission'); reply = 'Opening Mission Control.'; } else { reply = 'Mission Control is for Members and Leads only.'; } }
-  else if (/task/.test(t)) { showTab('mywork'); reply = 'Showing your tasks.'; }
-  else if (/inventory/.test(t)) { showTab('inventory'); reply = 'Opening the club inventory.'; }
-  else if (/procurement/.test(t)) { showTab('procurement'); reply = 'Opening procurement.'; }
-  else if (/block/.test(t)) { showTab('mywork'); reply = 'Showing your blockers.'; }
-  else if (/meeting/.test(t)) { showTab('meetings'); reply = 'Opening meetings.'; }
-  else if (/announcement/.test(t)) { showTab('announcements'); reply = 'Opening announcements.'; }
-  else {
-    const r = await api('/ask', { method: 'POST', body: { question: text } }).catch(() => null);
-    reply = r ? r.answer : 'I did not catch that. Please try again.';
-    if (r) {
-      showAskAnswer($('#jarvis-answer'), r);
-      if (r.direct && r.nav) navigateTo(r.nav);
-    }
+  // JARVIS is the voice assistant: every spoken command goes through
+  // the SAME intelligence engine as a typed question (POST /api/ask,
+  // server/src/jarvis.js) — records first, then an answer, then direct
+  // navigation. There are no canned local replies here any more: the
+  // old local branches ("Showing your tasks.", "Opening inventory.")
+  // answered without ever querying the records, which is why spoken
+  // commands got shallow answers while typed ones worked.
+  // The manual Talk button hears the wake word too ("ARC, open my
+  // work") — strip a leading ARC/ARK so the command itself is heard.
+  const cleaned = text.replace(/^\s*(hey\s+)?(arc|ark)\b[,\s]*/i, '').trim() || text;
+  // voice: true — the server runs the Gemini conversational layer on
+  // the grounded record answer for spoken commands (typed questions
+  // do not send this flag). Without a GEMINI_API_KEY the record
+  // answer is returned unchanged.
+  const r = await api('/ask', { method: 'POST', body: { question: cleaned, voice: true } }).catch(() => null);
+  const reply = r ? r.answer : 'I did not catch that. Please try again.';
+  if (r) {
+    showAskAnswer($('#jarvis-answer'), r);
+    if (r.direct && r.nav) navigateTo(r.nav);
   }
   speak(reply);
 }
@@ -255,20 +354,47 @@ async function enterApp(member) {
   $('#me-name').textContent = member.name; $('#me-role').textContent = displayIdentity(member);
   $('#me-photo').src = member.photo || '/assets/logo.png';
   buildTabs();
+  // Show a loading panel at once — the first data load can take
+  // 10–15 s on the live host (cold start + database wake), and until
+  // now the panel sat blank for that whole time with no feedback.
+  $('#view').innerHTML = '<div class="panel"><h3>LOADING…</h3><p class="dim">Loading the club records. This can take a few seconds the first time the site wakes up.</p></div>';
+  // Load the club data BEFORE the first render. Every tab renderer
+  // reads state/comm/work, and rendering with them still null throws
+  // on state.tasks — that was the "only Settings opens" bug: the
+  // first showTab('command') threw, enterApp aborted before refresh()
+  // ever ran, state stayed null forever, and every tab after that
+  // threw too. Settings is the one tab that only reads `me`, so it
+  // was the only tab that worked.
+  try { await refresh(); } catch (e) { $('#briefing').innerHTML = '<p>Could not load your briefing. Try refreshing the page.</p>'; }
   showTab('command');
   try {
-    await refresh();
-    showTab('command'); // re-render now that real data has loaded
     const brief = await briefText();
     $('#briefing').innerHTML = '<p>' + esc(brief) + '</p>';
     if (voiceOn) speak('ARC OS online. ' + brief);
   } catch (e) { $('#briefing').innerHTML = '<p>Could not load your briefing. Try refreshing the page.</p>'; }
 }
 async function refresh() {
-  const [s, c, w, led] = await Promise.all([api('/state'), api('/comm'), api('/work'), api('/ledger').catch(() => ({ sessions: [] }))]);
-  state = s; comm = c; work = w; work.ledger = led.sessions || [];
-  const gh = (state.members.find((m) => m.github_username) || {});
-  $('#top-status').textContent = `REPOS ${state.members.filter((m) => m.github_username).length} · GITHUB SYNC ${gh.github_status ? gh.github_status.toUpperCase() : 'NOT CONNECTED'} · APPROVALS ${(state.procurements || []).filter((p) => p.stage.includes('Tapaskar')).length}`;
+  // One failing endpoint must not wipe out the others: load each
+  // independently, keep whatever succeeded, and only fail outright
+  // when the roster itself (state) could not be loaded.
+  const [s, c, w, led] = await Promise.all([
+    api('/state').catch(() => null), api('/comm').catch(() => null),
+    api('/work').catch(() => null), api('/ledger').catch(() => ({ sessions: [] })),
+  ]);
+  if (s) state = s;
+  if (c) comm = c;
+  if (w) { work = w; work.ledger = (led.sessions || []); }
+  if (!state) throw new Error('Could not load the club records');
+  // The header used to show the sync status of only the FIRST linked
+  // member ("GITHUB SYNC DISCONNECTED") — and no sync had ever run, so
+  // that is what Lax saw, reading it as "the GitHub connection is
+  // missing". Show honest counts instead: how many usernames are
+  // linked, and how many have actually been synced. A username being
+  // linked is not a sync — repos/activity only appear after someone
+  // taps SYNC GITHUB (Members tab) or LINK & SYNC (Settings).
+  const ghLinked = state.members.filter((m) => m.github_username);
+  const ghSynced = ghLinked.filter((m) => m.github_status === 'public-linked');
+  $('#top-status').textContent = `REPOS ${ghLinked.length} · GITHUB SYNC ${ghSynced.length} OF ${ghLinked.length} SYNCED · APPROVALS ${(state.procurements || []).filter((p) => p.stage.includes('Tapaskar')).length}`;
 }
 
 // ---------- tabs ----------
@@ -294,7 +420,22 @@ function showTab(id) {
   document.querySelectorAll('#tabs button').forEach((b) => b.classList.toggle('active', b.dataset.tab === id));
   const v = $('#view');
   const renderers = { command: renderCommand, mywork: renderMyWork, feed: renderFeed, announcements: renderAnnouncements, meetings: renderMeetings, projects: renderProjects, graph: renderGraph, actions: renderActions, ledger: renderLedger, inventory: renderInventory, procurement: renderProcurement, passport: renderPassport, intelligence: renderIntelligence, mission: renderMissionControl, members: renderMembers, settings: renderSettings };
-  (renderers[id] || renderCommand)(v);
+  // Never render a data tab with no data: show a loading panel and
+  // retry the load instead of throwing and leaving the tab blank.
+  // Settings and Mission Control do not read state/comm/work, so they
+  // are exempt. A renderer that still throws shows an error panel
+  // with a refresh action — a tab must never silently do nothing.
+  if (!state || !comm || !work) {
+    if (id === 'settings' || id === 'mission') { (renderers[id])(v); return; }
+    v.innerHTML = '<div class="panel"><h3>LOADING…</h3><p class="dim">Loading the club records. If this stays, refresh the page.</p></div>';
+    refresh().then(() => { if (currentTab === id) showTab(id); }).catch(() => { if (currentTab === id) v.innerHTML = '<div class="panel"><h3>COULD NOT LOAD</h3><p>The club records did not load.</p><button onclick="location.reload()">REFRESH THE PAGE</button></div>'; });
+    return;
+  }
+  const tabError = (e) => { v.innerHTML = `<div class="panel"><h3>THIS TAB DID NOT LOAD</h3><p>${esc((e && e.message) || 'Something went wrong.')}</p><button onclick="location.reload()">REFRESH THE PAGE</button></div>`; };
+  try {
+    const out = (renderers[id] || renderCommand)(v);
+    if (out && typeof out.catch === 'function') out.catch(tabError);
+  } catch (e) { tabError(e); }
 }
 function memberName(id) { const m = (state.members || []).find((x) => x.id === id); return m ? m.name : '—'; }
 // Displayed identity: domain + semester only. Admin roles are never shown as a label.
@@ -317,7 +458,7 @@ function renderCommand(v) {
       <button id="ask-btn">ASK ARC — WHAT SHOULD I DO TODAY?</button> <span id="ask-out"></span></div>
     </div>
     <div class="panel"><h3>RECENT TIMELINE</h3>${(state.timeline || []).slice(0, 10).map((e) => `<p><span class="mono dim">${esc(e.created_at.slice(0, 10))}</span> <b>${esc(e.kind)}</b> — ${esc(e.title)}</p>`).join('') || '<p class="dim">No events yet.</p>'}</div>
-    ${canMissionControl(me) ? `<div class="panel"><h3>MISSION CONTROL</h3><p class="dim">Learning paths, MicroDuck, domain teams, daily log and semester plan.</p><button onclick="showTab('mission')">OPEN MISSION CONTROL</button></div>` : ''}`;
+    ${canMissionControl(me) ? `<div class="panel"><h3>MISSION CONTROL</h3><p class="dim">Your domain learning path.</p><button onclick="showTab('mission')">OPEN MISSION CONTROL</button></div>` : ''}`;
   $('#ask-btn').addEventListener('click', async () => { const r = await api('/ask', { method: 'POST', body: { question: 'what am I supposed to do today' } }); showAskAnswer($('#ask-out'), r); speak(r.answer); });
 }
 function renderMyWork(v) {
@@ -420,6 +561,7 @@ function renderProcurement(v) {
   $('#proc-form').addEventListener('submit', async (ev) => { ev.preventDefault(); try { const r = await api('/procurements', { method: 'POST', body: { name: $('#proc-name').value, quantity: Number($('#proc-qty').value), justification: $('#proc-just').value, inventoryNote: $('#proc-inv').value, unitPrice: Number($('#proc-price').value) || null, totalPrice: (Number($('#proc-price').value) || 0) * Number($('#proc-qty').value), vendor: $('#proc-vendor').value } }); $('#proc-out').textContent = 'Submitted to Prajwal. ' + (r.inventoryWarning || ''); await refresh(); } catch (e) { $('#proc-out').textContent = e.message; } });
 }
 async function renderPassport(v) {
+  v.innerHTML = '<div class="panel"><h3>ENGINEERING PASSPORT</h3><p class="dim">Loading…</p></div>';
   const targetId = (navFilter && navFilter.memberId) ? navFilter.memberId : me.id;
   let p;
   try { p = await api(`/passport/${targetId}`); }
@@ -433,27 +575,34 @@ async function renderPassport(v) {
   $('#skill-form').addEventListener('submit', async (ev) => { ev.preventDefault(); await api('/skills', { method: 'POST', body: { name: $('#skill-name').value, evidence: $('#skill-ev').value } }); $('#skill-out').textContent = 'Added as Self-reported.'; });
 }
 async function renderIntelligence(v) {
+  v.innerHTML = '<div class="panel"><h3>PROJECT INTELLIGENCE</h3><p class="dim">Loading…</p></div>';
   const intel = await api('/intelligence');
   v.innerHTML = `<div class="panel"><h3>PROJECT INTELLIGENCE</h3><p>${esc(intel.summary)}</p>${intel.findings.map((f) => `<p><span class="tag amber">${esc(f.type)}</span> ${esc(f.text)} ${f.ref ? `<span class="mono">${esc(f.ref)}</span>` : ''}</p>`).join('') || '<p>No findings.</p>'}</div>
   <div class="panel"><h3>ARC INTELLIGENCE CORE — ASK ARC</h3><form id="ask-form"><label>ASK <input id="ask-q" placeholder="What am I supposed to do today?"></label><button>ASK</button> <span id="ask-out2"></span></form></div>`;
   $('#ask-form').addEventListener('submit', async (ev) => { ev.preventDefault(); const r = await api('/ask', { method: 'POST', body: { question: $('#ask-q').value } }); showAskAnswer($('#ask-out2'), r); speak(r.answer); });
 }
 async function renderMissionControl(v) {
-  // The server is the gate: a Faculty/Mentor session gets 403 here even if
-  // the tab were somehow reached. The embedded site is Chidanand's public
-  // ARC-club Pages site — ARC OS links/embeds it live, it does not copy it,
-  // and its own login (if any) is separate from ARC OS.
+  v.innerHTML = '<div class="panel"><h3>MISSION CONTROL</h3><p class="dim">Loading your domain learning…</p></div>';
+  // Personalised learning ONLY: the server returns the signed-in
+  // user's own domain track and the shared core paths — nothing from
+  // any other domain. The full club site is NOT embedded here, because
+  // its iframe would show every domain's learning at once; it is
+  // linked below, clearly labelled as the full club site. Teams,
+  // members and everybody's work stay visible to everyone elsewhere
+  // in ARC OS — learning is the one thing personalised by domain.
   let mc = null;
   try { mc = await api('/mission-control'); } catch (e) {
     v.innerHTML = '<div class="panel"><h3>MISSION CONTROL</h3><p class="dim">Mission Control is for Members and Leads only.</p></div>';
     return;
   }
-  v.innerHTML = `<div class="panel"><h3>MISSION CONTROL — ARC · MISSION CONTROL</h3>
-    <p>${esc(mc.summary)}</p>
-    <ul>${(mc.contents || []).map((c) => `<li>${esc(c)}</li>`).join('')}</ul>
-    <p><a href="${esc(mc.url)}" target="_blank" rel="noopener">OPEN MISSION CONTROL IN A NEW TAB ↗</a> <span class="dim">· Source: ${esc(mc.repo)}</span></p>
-    <p class="dim">Shown live from the club site — if the embedded view below does not load, use the link above. Your ARC OS login does not carry over to that site.</p>
-    <iframe class="mission-frame" src="${esc(mc.url)}" title="ARC Mission Control"></iframe>
+  const track = mc.domainTrack;
+  v.innerHTML = `<div class="panel"><h3>MISSION CONTROL — YOUR LEARNING · ${esc(mc.domain || '')}</h3>
+    <p class="dim">Only your domain's learning is shown here. ${mc.live === false ? 'The live learning details could not be loaded just now, so only the track name is shown below.' : 'Live from the club site.'}</p>
+    ${track ? `<h3>YOUR DOMAIN PATH — ${esc(track.domain)}</h3>${track.note ? `<p>${esc(track.note)}</p>` : ''}${track.startHere ? `<p class="dim">Start here: <b>${esc(track.startHere)}</b></p>` : ''}
+    ${(track.resources || []).map((r) => `<p><a href="${esc(r.url)}" target="_blank" rel="noopener"><b>${esc(r.title)}</b></a> <span class="dim">· ${esc(r.provider || '')}${r.level ? ' · ' + esc(r.level) : ''}</span><br>${esc(r.why || '')}</p>`).join('') || '<p class="dim">No resources listed for this domain yet.</p>'}` : `<p class="dim">Your domain learning path — ${esc(mc.domain || '')} — could not be loaded live. Use the link below for the full club site.</p>`}
+    <h3>CORE LEARNING PATHS — SHARED BY EVERY MEMBER</h3>
+    ${(mc.corePaths || []).map((c) => `<p><b>${esc(c.level || '')} — ${esc(c.title || '')}</b> — <a href="${esc(c.url)}" target="_blank" rel="noopener">${esc(c.name || '')}</a><br><span class="dim">${esc(c.note || '')}</span></p>`).join('') || '<p class="dim">Core paths could not be loaded live.</p>'}
+    <p><a href="${esc(mc.url)}" target="_blank" rel="noopener">OPEN THE FULL CLUB MISSION CONTROL SITE IN A NEW TAB ↗</a> <span class="dim">· Source: ${esc(mc.repo)} — that site shows all domains; this page shows only yours.</span></p>
     </div>`;
 }
 function renderMembers(v) {
@@ -466,7 +615,7 @@ function renderSettings(v) {
   v.innerHTML = `<div class="panel"><h3>SETTINGS</h3><p>Signed in as <b>${esc(me.name)}</b> — ${esc(displayIdentity(me))}.</p>
   <p>GitHub: ${esc(me.github_username || 'not linked')} — ${esc(me.github_status || 'disconnected')}</p>
   <form id="gh-form"><label>GITHUB USERNAME <input id="gh-user" value="${esc(me.github_username || '')}" placeholder="e.g. Sophon-001"></label><button>LINK &amp; SYNC PUBLIC PROFILE</button> <span id="gh-out"></span></form>
-  <p class="dim">GitHub sign-in is not set up yet. Public-profile sync still works.</p>
+  <p class="dim">GitHub sign-in (OAuth) is not set up, and ARC OS does not need it — no GitHub password is ever asked for. Public-profile sync works from your username alone: link it above, then SYNC GITHUB (Members tab) to pull in your public repos and activity. Until a sync runs, the header shows 0 synced — that means "not synced yet", not "not connected".</p>
   <h3>CHANGE PASSWORD</h3><form id="pw-form"><label>CURRENT <input id="pw-cur" type="password"></label><label>NEW <input id="pw-new" type="password"></label><button>CHANGE PASSWORD</button> <span id="pw-out"></span></form></div>
   ${isSuper ? `<div class="panel"><h3>ACCOUNTS</h3><p>Issue one-time temporary passwords from here. The member must change it on next login. You can also set everyone's temporary password to their first name (for now) — except your own account, which you set yourself during first-time setup.</p><p><button id="firstname-btn">SET FIRST-NAME TEMP PASSWORDS FOR ALL</button> <span id="firstname-out"></span></p><div id="admin-accounts">Loading…</div></div>` : ''}`;
   $('#gh-form').addEventListener('submit', async (ev) => { ev.preventDefault(); try { await api('/github/link-public', { method: 'POST', body: { username: $('#gh-user').value.trim() } }); const r = await api('/github/sync', { method: 'POST', body: {} }); $('#gh-out').textContent = `Linked. Synced ${r.repos} repos, ${r.events} events.`; await refresh(); } catch (e) { $('#gh-out').textContent = e.message; } });

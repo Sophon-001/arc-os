@@ -74,29 +74,27 @@ function parsePeriod(q) {
 }
 
 // ---------- permissions (server-side, same rules as the rest of ARC OS) ----------
+// Lax, 2026-11-29 (corrected scope): teams, members and everybody's
+// work are visible to everyone. Only LEARNING (Mission Control) is
+// personalised by domain — nothing else is filtered by domain here.
+// So JARVIS answers about any member, team or work record for any
+// signed-in member/lead/faculty. The Mission Control gate (Members &
+// Leads only, Faculty/Mentor refused) lives in routes.js, not here.
 function isAdmin(u) { return u.role === 'super_admin' || u.role === 'admin'; }
 function isFacultyLike(u) { return ['faculty', 'mentor'].includes(u.role); }
-// Club-wide stats are for admin/faculty/mentor. Leads and members get
-// domain-scoped answers and the answer says so.
-function clubWide(u) { return isAdmin(u) || isFacultyLike(u); }
+// Club-wide stats are for everyone now — see the note above.
+function clubWide(u) { return true; }
 function visibleMembers(actor, all) {
-  if (clubWide(actor)) return all;
-  return all.filter((m) => m.id === actor.id || m.domain === actor.domain);
+  return all;
 }
 function canViewPerson(actor, target) {
-  if (!target) return false;
-  if (clubWide(actor)) return true;
-  return target.id === actor.id || target.domain === actor.domain;
+  return !!target;
 }
 function canViewTask(actor, task) {
-  if (clubWide(actor)) return true;
-  return task.assignee_id === actor.id || task.assigner_id === actor.id || task.domain === actor.domain;
+  return !!task;
 }
 function canViewReport(actor, rep, tasksById) {
-  if (clubWide(actor)) return true;
-  if (rep.member_id === actor.id) return true;
-  const t = tasksById.get(rep.task_id);
-  return !!t && (t.assigner_id === actor.id || t.domain === actor.domain);
+  return !!rep;
 }
 function findPerson(q, members) {
   const nq = ' ' + norm(q) + ' ';
@@ -189,6 +187,50 @@ function hoursFor(memberId, ledger, win) {
 }
 function nav(tab, label, filters = {}) { return { tab, label, filters }; }
 
+// ---------- knowing the person (personality layer) ----------
+// JARVIS talks to a person it knows: first name, domain, their real
+// tasks, hours and contributions. Every personal detail here comes
+// from the records — playful wording is fine, invented facts are
+// never OK. Nothing jokes about missed deadlines or faculty feedback:
+// playful means encouraging, never mocking.
+// Conversation memory is in-process only (a Map keyed by member id):
+// it remembers the last person talked about so a follow-up like
+// "what about him?" resolves. On Vercel it may reset between
+// serverless invocations — best effort, never promised as permanent.
+const convoMemory = new Map();
+function rememberPerson(actor, member) {
+  if (!actor || !member) return;
+  convoMemory.set(actor.id, { personId: member.id, personName: member.name });
+}
+function recalledPerson(actor) {
+  return (actor && convoMemory.get(actor.id)) || null;
+}
+function firstNameOf(m) { return String(m && m.name || '').replace(/^Dr\s+/i, '').split(' ')[0] || (m && m.name) || ''; }
+function personProfile(actor, d) {
+  const mine = d.tasks.filter((t) => t.assignee_id === actor.id);
+  const done = mine.filter((t) => ['Completed', 'Reviewed'].includes(t.status));
+  const open = mine.filter((t) => !['Completed', 'Reviewed'].includes(t.status));
+  const blocked = mine.filter((t) => t.status === 'Blocked');
+  const overdue = open.filter((t) => t.due_date && new Date(t.due_date) < new Date());
+  const contribs = d.contributions.filter((c) => c.member_id === actor.id);
+  const week = parsePeriod('this week');
+  const hrsWeek = hoursFor(actor.id, d.ledger, week);
+  const hrsAll = hoursFor(actor.id, d.ledger, { label: 'all records held', start: null, end: new Date() });
+  return { first: firstNameOf(actor), mine, done, open, blocked, overdue, contribs, hrsWeek, hrsAll };
+}
+// One short, warm, data-driven line about the user — used in the
+// briefing and in "open my work". Deterministic (no randomness, so
+// answers stay testable) and never mocking.
+function personalLine(p) {
+  if (p.mine.length === 0) return 'Your plate is clear right now — no tasks assigned. Either you are ahead of the game, or someone owes you work.';
+  if (p.done.length > 0 && p.open.length === 0) return `Everything on your plate is done — ${p.done.length} task(s) closed. Enjoy the quiet, or ask me what the team needs next.`;
+  if (p.blocked.length > 0) return `One of your tasks is blocked — say the word and I will open it for you.`;
+  if (p.done.length > 0) return `You have already closed ${p.done.length} task(s) — not bad at all.`;
+  if (p.hrsWeek.minutes > 0) return `You have logged ${fmtMins(p.hrsWeek.minutes)} of work this week — the ledger remembers, even when the rest of us forget.`;
+  if (p.overdue.length > 0) return `${p.overdue.length} task(s) are past their due date — want me to list them?`;
+  return 'Your work is lined up and waiting — say the word and I will walk you through it.';
+}
+
 // ---------- answer builders ----------
 function personWorkAnswer(actor, target, d, win, tasksById) {
   const tasks = d.tasks.filter((t) => t.assignee_id === target.id && canViewTask(actor, t));
@@ -210,6 +252,7 @@ function personWorkAnswer(actor, target, d, win, tasksById) {
   parts.push(`Tasks: ${inWin.length} in scope — ${completed.length} completed, ${pending.length} still pending` +
     (Object.keys(counts).length ? ` (${Object.entries(counts).map(([s, n]) => `${n} ${s}`).join(', ')})` : '') + '.');
   if (completed.length) parts.push(`Completed: ${completed.slice(0, 5).map((t) => `${t.key} "${t.title}"`).join('; ')}${completed.length > 5 ? `, and ${completed.length - 5} more` : ''}.`);
+  if (target.id === actor.id && completed.length) parts.push(`Nice going — ${completed.length} of those are already done.`);
   if (pending.length) parts.push(`Still pending: ${pending.slice(0, 5).map((t) => `${t.key} "${t.title}" — ${t.status}${t.due_date ? ', due ' + fmtDate(t.due_date) : ''}`).join('; ')}${pending.length > 5 ? `, and ${pending.length - 5} more` : ''}.`);
   if (reps.length) parts.push(`Reports: ${reps.length} submitted — ${approved.length} approved, ${awaitingReview.length} awaiting lead review, ${corrections.length} with corrections requested.` +
     (corrections.length ? ` Corrections: ${corrections.slice(0, 3).map((r) => r.review_note || '(no note)').join('; ')}.` : ''));
@@ -290,13 +333,30 @@ function facultyActivityAnswer(actor, person, d) {
 
 // ---------- main entry ----------
 async function askArc(actor, question) {
-  const raw = String(question || '');
-  const q = norm(raw);
+  // JARVIS is the voice assistant, and the voice path is primary: a
+  // spoken transcript may still carry its wake word ("ARC, open my
+  // work"), so strip a leading ARC/ARK here as well as in the
+  // frontend — the intent must work the same spoken or typed.
+  const raw0 = String(question || '');
+  const raw = raw0.replace(/^\s*(hey\s+)?(arc|ark)\b[,\s]*/i, '').trim() || raw0;
+  let q = norm(raw);
+  // Follow-ups remember the last person talked about: "what about
+  // him?" / "and his hours?" resolve to that person. Without a
+  // remembered person, the pronoun question is left as-is and the
+  // fallback says so honestly.
+  const recalled = recalledPerson(actor);
+  if (recalled) {
+    const name = norm(recalled.personName);
+    if (/^(and\s+)?(what|how) about (him|her|them)\??$/.test(q)) q = `what has ${name} done`;
+    else if (/\b(his|her|their)\s+hours?\b/.test(q)) q = q.replace(/\b(his|her|their)\s+hours?\b/, `how many hours did ${name} work`);
+    else if (/\b(he|she|they)\b/.test(q)) q = q.replace(/\b(he|she|they)\b/, name);
+  }
   const d = await gather();
+  const profile = personProfile(actor, d);
   const membersById = new Map(d.members.map((m) => [m.id, m]));
   const tasksById = new Map(d.tasks.map((t) => [t.id, t]));
   const win = parsePeriod(q);
-  const scopeNote = clubWide(actor) ? '' : ` (in your domain, ${actor.domain})`;
+  const scopeNote = '';
   const visible = visibleMembers(actor, d.members);
 
   // 0. Attendance — ARC OS has no attendance records at all.
@@ -307,9 +367,81 @@ async function askArc(actor, question) {
     };
   }
 
-  // 1. Explicit navigation: "open / show / take me to / view ..."
+  // 0b. Who is the admin / faculty / mentor / lead, or who is a named
+  // person — read from the member roles in the database, never
+  // hardcoded. "what is the admin name" used to fall through to the
+  // generic briefing because no branch matched it. The word "admin"
+  // is used in answers; the label "Super Admin" is never shown.
+  if (/\b(who|name|what)\b/.test(q) && /\badmin\b/.test(q)) {
+    const admins = d.members.filter((m) => isAdmin(m)).sort((a, b) => (a.rank || 99) - (b.rank || 99));
+    if (!admins.length) return { answer: 'No admin is recorded in ARC OS.', nav: nav('members', 'Open Member Directory', {}) };
+    const first = admins[0];
+    const rest = admins.slice(1);
+    const answer = rest.length
+      ? `The admin is ${first.name}. ${rest.map((m) => `${m.name} is the second admin`).join('; ')}.`
+      : `The admin is ${first.name}.`;
+    rememberPerson(actor, first);
+    return { answer, nav: nav('members', 'Open Member Directory', { memberId: first.id, memberName: first.name }), direct: /\b(open|show|take me to|go to|view|display)\b/.test(q) };
+  }
+  if (/\b(who|name|what)\b/.test(q) && /\bfaculty\b/.test(q)) {
+    const fac = d.members.filter((m) => m.role === 'faculty');
+    if (!fac.length) return { answer: 'No faculty member is recorded in ARC OS.', nav: nav('members', 'Open Member Directory', {}) };
+    rememberPerson(actor, fac[0]);
+    return { answer: `The faculty mentor is ${fac[0].name}.`, nav: nav('members', 'Open Member Directory', { memberId: fac[0].id, memberName: fac[0].name }), direct: /\b(open|show|take me to|go to|view|display)\b/.test(q) };
+  }
+  if (/\b(who|name|what)\b/.test(q) && /\bmentor\b/.test(q)) {
+    const men = d.members.filter((m) => m.role === 'mentor');
+    if (!men.length) return { answer: 'No mentor is recorded in ARC OS.', nav: nav('members', 'Open Member Directory', {}) };
+    rememberPerson(actor, men[0]);
+    return { answer: `The mentor is ${men[0].name}.`, nav: nav('members', 'Open Member Directory', { memberId: men[0].id, memberName: men[0].name }), direct: /\b(open|show|take me to|go to|view|display)\b/.test(q) };
+  }
+  if (/\bwho\b/.test(q) && /\blead\b/.test(q)) {
+    const domain = findDomain(q) || actor.domain;
+    const leads = d.members.filter((m) => m.role === 'lead' && m.domain === domain);
+    if (!leads.length) return { answer: `No lead is recorded for ${domain}.`, nav: nav('members', 'Open Member Directory', {}) };
+    return { answer: `The lead${leads.length > 1 ? 's' : ''} for ${domain} ${leads.length > 1 ? 'are' : 'is'} ${leads.map((m) => m.name).join(', ')}.`, nav: nav('members', 'Open Member Directory', {}) };
+  }
+  // "who is <person>" — a short identity from the roster, not a work
+  // history (that needs a work word, handled below).
+  if (/\bwho is\b|\btell me about\b/.test(q)) {
+    const pq = findPerson(q, visible);
+    if (pq && pq.member) {
+      const m = pq.member;
+      const roleWords = m.role === 'lead' ? 'Domain Lead' : m.role === 'faculty' ? 'Faculty' : m.role === 'mentor' ? 'Mentor' : isAdmin(m) ? 'admin' : 'member';
+      const done = d.tasks.filter((t) => t.assignee_id === m.id && ['Completed', 'Reviewed'].includes(t.status)).length;
+      const mine = d.tasks.filter((t) => t.assignee_id === m.id).length;
+      rememberPerson(actor, m);
+      return { answer: `${m.name} is a ${roleWords} in ${m.domain}, ${m.semester}${mine ? `, with ${mine} task(s) recorded, ${done} completed.` : '.'}`, nav: nav('members', 'Open Member Directory', { memberId: m.id, memberName: m.name }) };
+    }
+    if (pq && pq.ambiguous) return { answer: `More than one member matches that name: ${pq.ambiguous.map((m) => m.name).join(', ')}. Please say the full name.` };
+  }
+
+  // 0c. Member list — club-wide. "who are the members" / "list all
+  // members" is a list question, not a personal one. A navigation
+  // command ("show me all members") is left to the nav branch below,
+  // which opens the directory directly.
+  if (/\bmembers\b/.test(q) && /\b(list|all|who|what)\b/.test(q) && !/\bhow many\b/.test(q) && !/\b(open|show|take me to|go to|view|display)\b/.test(q)) {
+    const list = d.members;
+    if (!list.length) return { answer: 'No members are recorded in ARC OS yet.', nav: nav('members', 'Open Member Directory', {}) };
+    return { answer: `${list.length} member(s) in ARC: ${list.slice(0, 10).map((m) => `${m.name} (${m.domain})`).join('; ')}${list.length > 10 ? `, and ${list.length - 10} more` : ''}.`, nav: nav('members', 'Open Member Directory', {}) };
+  }
+  // A command is a command: it navigates FIRST and says what it
+  // opened. It must never fall through to the generic briefing —
+  // that was the "open my work just tells me what it knows" bug.
   const navIntent = /\b(open|show|take me to|go to|view|display)\b/.test(q);
   if (navIntent) {
+    if (/\bmy work\b|\bmy tasks?\b/.test(q)) {
+      const mine = d.tasks.filter((t) => t.assignee_id === actor.id);
+      const open = mine.filter((t) => !['Completed', 'Reviewed'].includes(t.status));
+      return { answer: `${profile.first}, opening your work — you have ${mine.length} task(s), ${open.length} still open${open.length ? ': ' + open.slice(0, 3).map((t) => `${t.key} "${t.title}" — ${t.status}`).join('; ') + '.' : '.'} ${personalLine(profile)}`, nav: nav('mywork', 'Open my work', { memberId: actor.id, memberName: actor.name }), direct: true };
+    }
+    if (/\bwork feed\b/.test(q)) return { answer: 'Opening the work feed.', nav: nav('feed', 'Open work feed', {}), direct: true };
+    if (/\bcommand center\b|\bdashboard\b/.test(q)) return { answer: 'Opening the Command Center.', nav: nav('command', 'Open Command Center', {}), direct: true };
+    if (/\bsettings\b/.test(q)) return { answer: 'Opening settings.', nav: nav('settings', 'Open settings', {}), direct: true };
+    if (/\bmy team\b/.test(q)) {
+      const tw = teamWorkAnswer(actor, actor.domain, d, win);
+      return { answer: `Opening your team — ${tw.answer}`, nav: nav('projects', 'Open my team', { domain: actor.domain, period: win.label }), direct: true };
+    }
     if (/\bwork records?\b|\btime ledger\b|\bmy hours\b|\bhours\b/.test(q) && !/\bhow many hours\b/.test(q)) {
       const person = findPerson(q.replace(/\b(open|show|take me to|go to|view|display|the|work records?|time ledger|my hours|hours)\b/g, ' '), visible);
       const target = person && person.member ? person.member : actor;
@@ -337,12 +469,20 @@ async function askArc(actor, question) {
       const target = m || next;
       return { answer: target ? `Opening the meeting "${target.title}".` : 'Opening meetings — no meeting with a confirmed time was found.', nav: nav('meetings', 'Open meetings', target ? { meetingId: target.id } : {}), direct: true };
     }
-    if (/\btask\b/.test(q)) {
+    if (/\btasks?\b/.test(q)) {
       const keyMatch = raw.match(/ARC-[A-Z]+-\d+/i);
       let task = keyMatch ? d.tasks.find((t) => t.key.toUpperCase() === keyMatch[0].toUpperCase()) : null;
       if (!task && /faculty/.test(q)) {
         task = d.tasks.filter((t) => { const a = membersById.get(t.assigner_id); return a && a.role === 'faculty' && canViewTask(actor, t); })[0];
         if (!task) return { answer: 'No matching task was found in the records I can show you.' };
+      }
+      // A list command ("show me the tasks", "show me all tasks") is
+      // club-wide unless the user says "my" — it opens the work feed
+      // with the list in the answer, not one personal task.
+      if (!task && !/\bmy\b/.test(q) && (/\btasks\b/.test(q) || /\blist\b/.test(q) || /\ball\b/.test(q))) {
+        const list = d.tasks.filter((t) => canViewTask(actor, t));
+        if (!list.length) return { answer: 'No tasks are recorded in ARC OS yet.', nav: nav('feed', 'Open work feed', {}), direct: true };
+        return { answer: `${list.length} task(s) recorded: ${list.slice(0, 5).map((t) => `${t.key} "${t.title}" — ${t.status} (${memberName(d.members, t.assignee_id)})`).join('; ')}${list.length > 5 ? `, and ${list.length - 5} more` : ''}.`, nav: nav('feed', 'Open work feed', {}), direct: true };
       }
       if (!task) task = d.tasks.filter((t) => t.assignee_id === actor.id && canViewTask(actor, t)).sort((a, b) => new Date(b.created_at) - new Date(a.created_at))[0];
       if (!task) return { answer: 'No matching task was found in the records I can show you.' };
@@ -352,6 +492,9 @@ async function askArc(actor, question) {
     if (/\bprocurement\b/.test(q)) return { answer: 'Opening procurement.', nav: nav('procurement', 'Open procurement', {}), direct: true };
     if (/\bannouncement/.test(q)) return { answer: 'Opening announcements.', nav: nav('announcements', 'Open announcements', {}), direct: true };
     if (/\bintelligence\b/.test(q)) return { answer: 'Opening Project Intelligence.', nav: nav('intelligence', 'Open Intelligence', {}), direct: true };
+    // A navigation command that matched no specific target: say what
+    // can be opened, instead of answering with a generic briefing.
+    return { answer: 'I can open your work, the work feed, the Command Center, meetings, members, Mission Control, inventory, procurement, your Passport, or settings. Say, for example, "open my work".', nav: nav('command', 'Open Command Center', {}) };
   }
 
   // 2. Hours — recorded ledger time only, never GitHub/messages/logins.
@@ -362,15 +505,14 @@ async function askArc(actor, question) {
     const personAny = cleaned ? findPerson(cleaned, d.members) : null;
     if (personAny && personAny.ambiguous) return { answer: `More than one member matches that name: ${personAny.ambiguous.map((m) => m.name).join(', ')}. Please say the full name.` };
     if (personAny && personAny.member) {
-      if (!canViewPerson(actor, personAny.member)) return { answer: `${personAny.member.name} is outside your team, so I cannot share their work records with you. I can show you your own records and your domain's.` };
       target = personAny.member;
     }
     else if (!selfRef && cleaned) {
       // A name was given but matches nobody on the roster.
       return { answer: `There is no member called "${cleaned.replace(/\s+/g, ' ').trim()}" in ARC OS. I can only report hours for members on the roster.` };
     }
-    if (!canViewPerson(actor, target)) return { answer: `${target.name} is outside your team, so I cannot share their work records with you. I can show you your own records and your domain's.` };
     const hrs = hoursFor(target.id, d.ledger, win);
+    rememberPerson(actor, target);
     const sessions = hrs.sessions;
     const byTask = {};
     for (const s of sessions) { const k = s.task_id ? (tasksById.get(s.task_id)?.key || 'task') : 'no task'; byTask[k] = (byTask[k] || 0) + (s.duration_minutes || 0); }
@@ -380,14 +522,11 @@ async function askArc(actor, question) {
     return { answer, nav: nav('ledger', `Open ${target.name.split(' ')[0]}'s work records`, { memberId: target.id, memberName: target.name, period: win.label }) };
   }
 
-  // 3. Person work history.
-  const personAny = findPerson(q, d.members);
-  if (personAny && personAny.member && !canViewPerson(actor, personAny.member) && /\b(work|done|did|worked|contributed|contribution|report\w*|submitted|hours|today|week|yesterday|month|semester|last 7|pending|completed)\b/.test(q)) {
-    return { answer: `${personAny.member.name} is outside your team, so I cannot share their work records with you. I can show you your own records and your domain's.` };
-  }
+  // 3. Person work history. (Everybody's work is visible to everyone —
+  // Lax, 2026-11-29 — so there is no "outside your team" refusal here.)
   const personQ = findPerson(q, visible);
   if (personQ && personQ.member && /\b(work|done|did|worked|contributed|contribution|report\w*|submitted|hours|today|week|yesterday|month|semester|last 7|pending|completed)\b/.test(q)) {
-    if (!canViewPerson(actor, personQ.member)) return { answer: `${personQ.member.name} is outside your team, so I cannot share their work records with you.` };
+    rememberPerson(actor, personQ.member);
     return personWorkAnswer(actor, personQ.member, d, win, tasksById);
   }
   if (personQ && personQ.ambiguous && /\b(work|done|report|hours)\b/.test(q)) {
@@ -413,15 +552,33 @@ async function askArc(actor, question) {
     if (lead) return facultyActivityAnswer(actor, lead, d);
   }
   if (facultyPerson && facultyPerson.member && /\b(assign\w*|feedback|review\w*|deadline\w*|decision\w*|told|given|done|regarding|about)\b/.test(q)) {
+    rememberPerson(actor, facultyPerson.member);
     return facultyActivityAnswer(actor, facultyPerson.member, d);
   }
 
-  // 6. Component request status.
-  if (/\bcomponent request\b/.test(q) || (/\bcomponent\b/.test(q) && /\b(status|approved|pending|my|request)\b/.test(q))) {
-    const mine = d.componentRequests.filter((c) => c.member_id === actor.id || isAdmin(actor) || actor.name === 'Prajwal' || isFacultyLike(actor));
-    const visibleReqs = mine.filter((c) => c.member_id === actor.id || isAdmin(actor) || actor.name === 'Prajwal' || isFacultyLike(actor));
-    if (!visibleReqs.length) return { answer: 'No component request is recorded for you. Requests go to Prajwal and start as "Pending Prajwal\'s Review".', nav: nav('inventory', 'Open inventory', {}) };
-    const r = visibleReqs[0];
+  // 5b. Task list as a question ("what tasks are there", "list the
+  // tasks") — club-wide unless the user says "my". ("show me the
+  // tasks" is a command and is handled in the nav branch above.)
+  if (/\btasks?\b/.test(q) && !/\bmy\b/.test(q) && !/\bhow many\b/.test(q) && /\b(list|all|what|which|are there)\b/.test(q)) {
+    const list = d.tasks.filter((t) => canViewTask(actor, t));
+    if (!list.length) return { answer: 'No tasks are recorded in ARC OS yet.', nav: nav('feed', 'Open work feed', {}) };
+    return { answer: `${list.length} task(s) recorded: ${list.slice(0, 5).map((t) => `${t.key} "${t.title}" — ${t.status} (${memberName(d.members, t.assignee_id)})`).join('; ')}${list.length > 5 ? `, and ${list.length - 5} more` : ''}.`, nav: nav('feed', 'Open work feed', {}) };
+  }
+
+  // 6. Component request status / list. A list question ("component
+  // requests", "what component requests are there") is club-wide;
+  // only "my component request" is personal.
+  if (/\bcomponent requests?\b/.test(q) || (/\bcomponent\b/.test(q) && /\b(status|approved|pending|my|request)\b/.test(q))) {
+    const personal = /\bmy\b/.test(q);
+    const list = personal ? d.componentRequests.filter((c) => c.member_id === actor.id) : d.componentRequests;
+    if (!list.length) return { answer: personal ? 'No component request is recorded for you. Requests go to Prajwal and start as "Pending Prajwal\'s Review".' : 'No component requests are recorded in ARC OS yet.', nav: nav('inventory', 'Open inventory', {}) };
+    if (!personal) {
+      return {
+        answer: `${list.length} component request(s) recorded: ${list.slice(0, 5).map((c) => `${(d.components.find((x) => x.id === c.component_id) || {}).name || 'a component'} × ${c.quantity} — ${c.status} (requested by ${memberName(d.members, c.member_id)})`).join('; ')}${list.length > 5 ? `, and ${list.length - 5} more` : ''}.`,
+        nav: nav('inventory', 'Open inventory', {}),
+      };
+    }
+    const r = list[0];
     const comp = d.components.find((c) => c.id === r.component_id);
     return {
       answer: `Your component request: ${(comp || {}).name || 'a component'} × ${r.quantity} — ${r.status}${r.allocated_quantity ? `, ${r.allocated_quantity} allocated` : ''}${r.reviewer_note ? ` — note: "${r.reviewer_note}"` : ''}${r.return_date ? ` — return by ${fmtDate(r.return_date)}` : ''}. Requested ${fmtDate(r.created_at)}.`,
@@ -430,11 +587,22 @@ async function askArc(actor, question) {
     };
   }
 
-  // 7. Procurement status.
+  // 7. Procurement status / list. A list question ("procurement list",
+  // "show me procurement" is a command, handled above) is club-wide;
+  // only "my procurement" is personal. The live answer used to say
+  // "No procurement request is recorded for you" when the club-wide
+  // list was simply empty — that framing was wrong.
   if (/\bprocurement\b/.test(q)) {
-    const mine = d.procurements.filter((p) => p.requester_id === actor.id || isAdmin(actor) || actor.name === 'Prajwal' || (actor.name.startsWith('Dr Rakesh')));
-    if (!mine.length) return { answer: 'No procurement request is recorded for you. Procurement goes Member/Lead → Prajwal → Tapaskar Sir.', nav: nav('procurement', 'Open procurement', {}) };
-    const p = mine[0];
+    const personal = /\bmy\b|\bfor me\b/.test(q);
+    const list = personal ? d.procurements.filter((p) => p.requester_id === actor.id) : d.procurements;
+    if (!list.length) return { answer: personal ? 'No procurement request is recorded for you. Procurement goes Member/Lead → Prajwal → Tapaskar Sir.' : 'No procurement requests are recorded in ARC OS yet.', nav: nav('procurement', 'Open procurement', {}) };
+    if (!personal) {
+      return {
+        answer: `${list.length} procurement request(s) recorded: ${list.slice(0, 5).map((p) => `"${p.name}" × ${p.quantity} — ${p.stage} (requested by ${memberName(d.members, p.requester_id)})`).join('; ')}${list.length > 5 ? `, and ${list.length - 5} more` : ''}.`,
+        nav: nav('procurement', 'Open procurement', {}),
+      };
+    }
+    const p = list[0];
     return {
       answer: `Your procurement request "${p.name}" × ${p.quantity} is at stage: ${p.stage}.${p.prajwal_review ? ` Prajwal: "${p.prajwal_review}".` : ''}${p.tapaskar_review ? ` Tapaskar Sir: "${p.tapaskar_review}".` : ''} Approval is not a purchase and an order is not a receipt — stock is added only when it is received.`,
       nav: nav('procurement', 'Open procurement request', { procurementId: p.id }),
@@ -522,17 +690,23 @@ async function askArc(actor, question) {
   }
 
   // 11. Club statistics — calculated from the actual database.
+  // Everybody's work and membership is visible to everyone (Lax,
+  // 2026-11-29), so these counts are club-wide for every role.
   if (/\bhow many\b/.test(q) || /\bwhich members have not been assigned\b/.test(q)) {
-    const scopeMembers = clubWide(actor) ? d.members : visible;
+    const scopeMembers = d.members;
     const leads = scopeMembers.filter((m) => m.role === 'lead').length;
     const faculty = d.members.filter((m) => m.role === 'faculty').length;
     const mentors = d.members.filter((m) => m.role === 'mentor').length;
-    const projects = clubWide(actor) ? d.projects : d.projects.filter((p) => p.domain === actor.domain);
-    const tasks = clubWide(actor) ? d.tasks : d.tasks.filter((t) => t.domain === actor.domain);
+    const projects = d.projects;
+    const tasks = d.tasks;
     if (/\bwhich members have not been assigned\b/.test(q)) {
       const assigned = new Set(d.tasks.map((t) => t.assignee_id));
       const unassigned = scopeMembers.filter((m) => !assigned.has(m.id) && !isFacultyLike(m));
       return { answer: unassigned.length ? `${unassigned.length} member(s) have no task assigned in the records: ${unassigned.map((m) => `${m.name} (${m.domain})`).join('; ')}.` : 'Every member in scope has at least one task assigned in the records.', nav: nav('members', 'Open Member Directory', {}) };
+    }
+    if (/\btask/.test(q)) {
+      const done = tasks.filter((t) => ['Completed', 'Reviewed'].includes(t.status)).length;
+      return { answer: `There are ${tasks.length} task(s) recorded${scopeNote}, ${done} completed.`, nav: nav('feed', 'Open work feed', {}) };
     }
     if (/\bproject/.test(q)) {
       const perProject = projects.map((p) => {
@@ -568,12 +742,16 @@ async function askArc(actor, question) {
   const myReports = d.reports.filter((r) => r.member_id === actor.id);
   const myBlockers = d.blockers.filter((b) => b.status === 'Open' && b.reporter_id === actor.id);
   const anns = d.announcements.slice(0, 5);
-  if (/\btoday\b|\bdo today\b|\bsupposed to\b/.test(q)) {
+  if (/\btoday\b|\bdo today\b|\bsupposed to\b|\bbrief\b/.test(q)) {
     const today = myTasks.filter((t) => t.due_date && fmtDate(t.due_date) === dayStr(new Date()));
+    // The briefing is the one place the generic summary belongs — and
+    // it is personal: JARVIS greets the user by name, in their domain,
+    // and says something real about their own work.
+    const hello = `Hello ${profile.first}. ${actor.domain ? `Your ${actor.domain} work, at a glance. ` : ''}${personalLine(profile)}`;
     return {
       answer: myTasks.length
-        ? `You have ${myTasks.length} active task(s). ${myTasks.slice(0, 3).map((t) => `${t.key} "${t.title}" — ${t.status}, due ${t.due_date || 'no date'}. Objective: ${t.objective || ''}`).join(' ')} ${today.length ? `${today.length} due today.` : 'None due today.'}`
-        : 'You have no tasks assigned. Ask your lead to assign one.',
+        ? `${hello} You have ${myTasks.length} active task(s). ${myTasks.slice(0, 3).map((t) => `${t.key} "${t.title}" — ${t.status}, due ${t.due_date || 'no date'}. Objective: ${t.objective || ''}`).join(' ')} ${today.length ? `${today.length} due today.` : 'None due today.'}`
+        : `${hello} You have no tasks assigned. Ask your lead to assign one.`,
       nav: nav('mywork', 'Open my work', { memberId: actor.id, memberName: actor.name }),
       links: myTasks.slice(0, 3).map((t) => ({ type: 'task', key: t.key, title: t.title, taskId: t.id })),
     };
@@ -589,11 +767,14 @@ async function askArc(actor, question) {
     return { answer: anns.length ? `Latest announcements: ${anns.map((a) => a.title).join('; ')}.` : 'No announcements are recorded.', nav: nav('announcements', 'Open announcements', {}) };
   }
 
-  // Fallback: honest summary, no vague reassurance.
+  // Fallback: say plainly what could not be found. The generic
+  // 0-tasks briefing used to be the answer here — so "what is the
+  // admin name" got "you have 0 task(s)..." instead of an answer.
+  // That briefing belongs ONLY to "brief me" / "what's happening"
+  // above; an unrecognised question must never receive it.
   return {
-    answer: `From the records I can show you: you have ${myTasks.length} task(s), ${myBlockers.length} open blocker(s), and ${anns.length} recent announcement(s). Ask me things like "how many active members are in ARC?", "what has my team completed this week?", "has Rakesh Sir assigned me anything?", or "what is the status of my component request?" — I answer from the actual records, and I will say so when something is not recorded.`,
+    answer: `I don't have an answer for "${raw.slice(0, 80)}" in the club records — I couldn't match it to a member, task, meeting, request, or topic I know. I can answer questions about members and roles ("who is the admin?"), your work and tasks, hours from the time ledger, meetings, component requests, the procurement list, announcements, and your domain learning. Try one of those, or say "brief me" for an overview.`,
     nav: nav('command', 'Open Command Center', {}),
-    links: myTasks.slice(0, 3).map((t) => ({ type: 'task', key: t.key, title: t.title, taskId: t.id })),
   };
 }
 

@@ -762,24 +762,73 @@ router.get('/github/oauth-start', (req, res) => {
 // by itself. Note: the site itself is public, so the gate controls what
 // ARC OS shows, not who can open the public link directly.
 const MISSION_CONTROL_URL = 'https://chidanand26.github.io/ARC-club/';
+const MC_DATA_URL = process.env.MISSION_CONTROL_DATA_URL || 'https://chidanand26.github.io/ARC-club/data.json';
 function canSeeMissionControl(u) {
   return ['member', 'lead', 'super_admin', 'admin'].includes(u.role);
 }
-router.get('/mission-control', requireAuth, (req, res) => {
+// Learning is personalised by domain (Lax, 2026-11-29): a member sees
+// ONLY their own domain's learning path. Teams, members and everybody's
+// work stay visible to everyone — this filtering is for learning only.
+// The club site's public data.json has one domainPaths entry per
+// domain, so the server fetches it and returns only the entry matching
+// the signed-in user's domain, plus the core paths shared by every
+// member. The full site is never embedded (its iframe would show all
+// domains at once); it is linked, labelled as the full club site.
+// Fetched live and cached 10 minutes; if the club site cannot be
+// reached, the endpoint still answers with the track name only.
+const MC_DOMAIN_KEYWORDS = {
+  'Mechanical Design and CAD': 'mechanical',
+  'Electronics and Embedded Systems': 'electronics',
+  'Control Systems and Mechatronics': 'control',
+  'Perception': 'perception',
+  'AI and ML': 'ai',
+  'ROS, Simulation and Digital Twin': 'ros',
+  'Drones and Autonomous Navigation': 'navigation',
+};
+function mcDomainMatch(entryDomain, userDomain) {
+  const kw = MC_DOMAIN_KEYWORDS[userDomain];
+  const e = String(entryDomain || '').toLowerCase();
+  if (kw) return e.includes(kw);
+  return e === String(userDomain || '').toLowerCase();
+}
+let mcCache = null, mcCacheAt = 0;
+async function mcLoadData() {
+  if (mcCache && Date.now() - mcCacheAt < 10 * 60 * 1000) return mcCache;
+  const ctrl = new AbortController();
+  const to = setTimeout(() => ctrl.abort(), 8000);
+  try {
+    const res = await fetch(MC_DATA_URL, { signal: ctrl.signal });
+    if (!res.ok) throw new Error('club site returned ' + res.status);
+    const data = await res.json();
+    mcCache = data; mcCacheAt = Date.now();
+    return data;
+  } finally { clearTimeout(to); }
+}
+router.get('/mission-control', requireAuth, async (req, res) => {
   if (!canSeeMissionControl(req.user)) return res.status(403).json({ error: 'Mission Control is for Members and Leads only' });
+  const domain = req.user.domain;
+  let data = null;
+  try { data = await mcLoadData(); } catch (_) { data = null; }
+  const track = data && Array.isArray(data.domainPaths)
+    ? data.domainPaths.find((p) => mcDomainMatch(p.domain, domain)) : null;
+  const corePaths = data && Array.isArray(data.coreLevels)
+    ? data.coreLevels.map((c) => ({ level: c.level, title: c.title, name: c.name, url: c.url, note: c.note })) : [];
   res.json({
     ok: true,
     url: MISSION_CONTROL_URL,
     repo: 'https://github.com/Chidanand26/ARC-club',
     title: 'ARC · Mission Control',
-    summary: 'Learning paths, MicroDuck, domain teams, daily log and semester plan.',
+    summary: `Learning for your domain — ${domain}. Only your domain's learning is shown here.`,
+    domain,
+    live: !!data,
+    domainTrack: track ? {
+      domain: track.domain, slug: track.slug || '', note: track.note || '', startHere: track.startHere || '',
+      resources: (track.resources || []).map((r) => ({ title: r.title, provider: r.provider || '', url: r.url, level: r.level || '', cost: r.cost || '', why: r.why || '' })),
+    } : null,
+    corePaths,
     contents: [
+      `Your domain learning path — ${track ? track.domain : domain}`,
       'Eight core learning paths every member works through',
-      'Seven domain tracks — Mechanical/CAD, Electronics, Control, Perception, AI/ML, ROS/Simulation, Navigation',
-      'MicroDuck — simulation-first biped, 8-week roadmap',
-      'Seven domain teams — every member and their task',
-      'Daily log and day streak',
-      'Semester plan',
     ],
   });
 });
@@ -807,6 +856,21 @@ router.post('/ask', requireAuth, async (req, res) => {
   const { askArc } = require('./jarvis');
   try {
     const out = await askArc(req.user, req.body.question || '');
+    // Conversational layer, VOICE ONLY: when the question came from
+    // voice (wake word or Talk to ARC), Gemini rephrases the grounded
+    // record answer into natural spoken JARVIS English. Gemini never
+    // generates facts — it only rephrases out.answer. With no
+    // GEMINI_API_KEY set, or if the call fails, the record answer is
+    // served unchanged (conversational: false). Typed questions skip
+    // this and stay exactly as the engine wrote them. Navigation
+    // (nav / direct / links) is never touched by the rephrase.
+    if (req.body.voice === true) {
+      const { rephraseWithGemini } = require('./gemini');
+      const firstName = String(req.user.name || '').replace(/^Dr\s+/i, '').split(' ')[0];
+      const spoken = await rephraseWithGemini({ question: req.body.question || '', recordAnswer: out.answer, firstName, domain: req.user.domain });
+      if (spoken) { out.answer = spoken; out.conversational = true; }
+      else out.conversational = false;
+    }
     res.json(out);
   } catch (e) {
     res.status(500).json({ answer: 'I could not read the club records just now. Please try again.' });

@@ -59,6 +59,7 @@ server.listen(PORT, async () => {
     check('vercel entry: unauthenticated state refused', unauth === 401, 'status=' + unauth);
     const mc = await req('/api/mission-control', { headers: H });
     check('vercel entry: mission-control allowed for Lax', mc.ok === true && mc.url === 'https://chidanand26.github.io/ARC-club/', JSON.stringify(mc.url));
+    check('vercel entry: mission-control personalised to Lax domain only', mc.domain === 'Drones and Autonomous Navigation' && !/Mechanical Design and CAD|Electronics and Embedded Systems|Control Systems and Mechatronics/.test(JSON.stringify(mc.contents)) && (!mc.domainTrack || mc.domainTrack.domain === 'Drones and Autonomous Navigation'), JSON.stringify({ domain: mc.domain, live: mc.live }));
     const askCounts = await req('/api/ask', { method: 'POST', headers: H, body: { question: 'how many active members are in ARC?' } });
     check('vercel entry: JARVIS club count from real DB', /20/.test(askCounts.answer) && askCounts.nav && askCounts.nav.tab === 'members', askCounts.answer);
     const askAtt = await req('/api/ask', { method: 'POST', headers: H, body: { question: 'whose attendance is the lowest this semester?' } });
@@ -67,6 +68,12 @@ server.listen(PORT, async () => {
     check('vercel entry: JARVIS hours — none recorded, not guessed', /no work hours recorded/i.test(askHours.answer), askHours.answer);
     const askNav = await req('/api/ask', { method: 'POST', headers: H, body: { question: 'show me the work records' } });
     check('vercel entry: JARVIS direct navigation to ledger', askNav.direct === true && askNav.nav && askNav.nav.tab === 'ledger', JSON.stringify(askNav.nav));
+    const askVoice = await req('/api/ask', { method: 'POST', headers: H, body: { question: 'ARC, open my work' } });
+    check('vercel entry: spoken "ARC, open my work" goes through the same engine', askVoice.direct === true && askVoice.nav && askVoice.nav.tab === 'mywork', askVoice.answer);
+    const askVoiceFlag = await req('/api/ask', { method: 'POST', headers: H, body: { question: 'what is the admin name', voice: true } });
+    check('vercel entry: voice admin question answered from DB roles', /Lakshmi Saunshi/.test(askVoiceFlag.answer) && /Chidanand Karennavar/.test(askVoiceFlag.answer) && !/0 task\(s\)/.test(askVoiceFlag.answer), askVoiceFlag.answer);
+    const askVoiceList = await req('/api/ask', { method: 'POST', headers: H, body: { question: 'procurement list', voice: true } });
+    check('vercel entry: voice procurement list is club-wide', /No procurement requests are recorded in ARC OS yet/.test(askVoiceList.answer) || /procurement request\(s\) recorded/.test(askVoiceList.answer), askVoiceList.answer);
     const mcUnauth = await fetch(BASE + '/api/mission-control').then((r) => r.status);
     check('vercel entry: mission-control unauthenticated refused', mcUnauth === 401, 'status=' + mcUnauth);
     console.log(process.exitCode ? 'VERCEL SMOKE TEST: FAILURES ABOVE' : 'VERCEL SMOKE TEST: ALL PASS');

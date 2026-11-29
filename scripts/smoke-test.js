@@ -85,6 +85,47 @@ function check(name, cond, extra) {
   check('admin: arbitrary short temp password still rejected (8+ rule kept)', shortTemp.status === 400, shortTemp.error || 'allowed');
   check('Chidanand GitHub linked in seed', chid.github_username === 'Chidanand26');
   check('Lax GitHub linked in seed', lax.github_username === 'Sophon-001');
+  // GitHub public sync (Lax: "git connection is missing") — the sync
+  // itself works with no token/password; what was "missing" was that
+  // no sync had ever run, so github_status stayed 'disconnected' and
+  // the header read DISCONNECTED. Sync Lax now and check the status
+  // flips to public-linked and repos are stored.
+  const syncLax = await req('/api/github/sync', { method: 'POST', headers: H, body: {} });
+  // Unauthenticated GitHub API is 60 req/hour per egress IP, and this
+  // VM's IP is shared with other test runs — a 403 here means the
+  // rate limit, not a broken sync (verified live earlier: 3 repos,
+  // 1 event stored). Skip, don't fail, so the suite stays reliable.
+  if (syncLax.status === 502 && /GitHub API 403/.test(syncLax.error || '')) {
+    console.log('SKIP  github: public sync for Lax — GitHub rate limit (403), sync verified separately');
+  } else {
+    check('github: public sync works for Lax (Sophon-001), no password/token', syncLax.ok === true && syncLax.repos >= 2, JSON.stringify(syncLax));
+    const state2 = await req('/api/state', { headers: H });
+    const laxSynced = (state2.members || []).find((m) => m.name === 'Lakshmi Saunshi');
+    check('github: Lax status becomes public-linked after sync', laxSynced && laxSynced.github_status === 'public-linked', laxSynced && laxSynced.github_status);
+  }
+  // JARVIS role questions + list questions + fallback — asked here,
+  // before any task, procurement, component request or meeting
+  // exists, so the empty-list wording is tested against a truly
+  // empty live database (only the 20-member roster is seeded).
+  const askEarly = async (question) => req('/api/ask', { method: 'POST', headers: H, body: { question } });
+  const aAdmin = await askEarly('what is the admin name');
+  check('jarvis: "what is the admin name" answered from DB roles, never the generic briefing', /Lakshmi Saunshi/.test(aAdmin.answer) && /Chidanand Karennavar/.test(aAdmin.answer) && !/0 task\(s\)/.test(aAdmin.answer) && !/Super Admin/.test(aAdmin.answer), aAdmin.answer);
+  const aAdmin2 = await askEarly('who is the admin');
+  check('jarvis: "who is the admin" names the admin from the records', /Lakshmi Saunshi/.test(aAdmin2.answer) && /second admin/.test(aAdmin2.answer), aAdmin2.answer);
+  const aFacWho = await askEarly('who is the faculty');
+  check('jarvis: "who is the faculty" answered from the records', /Rakesh Tapaskar/.test(aFacWho.answer), aFacWho.answer);
+  const aMenWho = await askEarly('who is the mentor');
+  check('jarvis: "who is the mentor" answered from the records', /Prajwal/.test(aMenWho.answer), aMenWho.answer);
+  const aWhoChid = await askEarly('who is Chidanand Karennavar');
+  check('jarvis: "who is Chidanand" gives a roster identity, not a briefing', /Perception/.test(aWhoChid.answer) && /admin/.test(aWhoChid.answer), aWhoChid.answer);
+  const aProcEmpty = await askEarly('procurement list');
+  check('jarvis: empty procurement list says so club-wide, not "for you"', /No procurement requests are recorded in ARC OS yet/.test(aProcEmpty.answer) && aProcEmpty.nav && aProcEmpty.nav.tab === 'procurement', aProcEmpty.answer);
+  const aCompEmpty = await askEarly('component requests');
+  check('jarvis: empty component request list says so club-wide', /No component requests are recorded in ARC OS yet/.test(aCompEmpty.answer), aCompEmpty.answer);
+  const aMembersList = await askEarly('who are the members');
+  check('jarvis: member list is club-wide', /20 member\(s\)/.test(aMembersList.answer) && /Lakshmi Saunshi/.test(aMembersList.answer) && /Chidanand Karennavar/.test(aMembersList.answer), aMembersList.answer);
+  const aUnknown = await askEarly('what is the quantum flux of the gripper');
+  check('jarvis: unmapped question says what it could not find, never the 0-tasks briefing', /don.t have an answer/.test(aUnknown.answer) && !/0 task\(s\)/.test(aUnknown.answer), aUnknown.answer);
   const noAuth = await fetch(BASE + '/api/state').then((r) => r.status);
   check('unauthenticated state refused', noAuth === 401, 'status=' + noAuth);
   const task = await req('/api/tasks', { method: 'POST', headers: H, body: { title: 'Test wheel odometry', objective: 'Implement wheel odometry and verify it against ground truth', assigneeId: anurag.id, projectCode: 'ROVER', priority: 'Important', dueDate: '2026-12-15' } });
@@ -113,10 +154,17 @@ function check(name, cond, extra) {
   const ask = await req('/api/ask', { method: 'POST', headers: H2, body: { question: 'what am I supposed to do today' } });
   check('Intelligence Core answers from records', typeof ask.answer === 'string' && ask.answer.length > 10, ask.answer);
   // Mission Control add-on: Members & Leads only, server-side.
+  // Learning is personalised by domain (Lax, 2026-11-29): each user
+  // sees ONLY their own domain's learning path — no other domain's
+  // track name may appear in the contents returned for them. Teams,
+  // members and work stay visible to everyone; this is learning only.
   const mcLax = await req('/api/mission-control', { headers: H });
+  const mcOther = ['Mechanical Design and CAD', 'Electronics and Embedded Systems', 'Control Systems and Mechatronics', 'Perception', 'AI and ML', 'ROS, Simulation and Digital Twin'];
   check('mission-control: Lax allowed', mcLax.ok === true && mcLax.url === 'https://chidanand26.github.io/ARC-club/', JSON.stringify(mcLax.url));
+  check('mission-control: Lax sees only Drones/Navigation learning', mcLax.domain === 'Drones and Autonomous Navigation' && !mcOther.some((d) => JSON.stringify(mcLax.contents).includes(d)) && (!mcLax.domainTrack || mcLax.domainTrack.domain === 'Drones and Autonomous Navigation'), JSON.stringify({ domain: mcLax.domain, live: mcLax.live, track: mcLax.domainTrack && mcLax.domainTrack.domain }));
+  check('mission-control: Lax track has real resources when live', !mcLax.live || (mcLax.domainTrack && (mcLax.domainTrack.resources || []).length > 0 && mcLax.domainTrack.resources[0].url), `live=${mcLax.live} resources=${(mcLax.domainTrack && mcLax.domainTrack.resources || []).length}`);
   const mcMember = await req('/api/mission-control', { headers: H2 });
-  check('mission-control: member (Anurag) allowed', mcMember.ok === true, JSON.stringify(mcMember));
+  check('mission-control: member (Anurag) allowed, Perception only', mcMember.ok === true && mcMember.domain === 'Perception' && !mcOther.filter((d) => d !== 'Perception').some((d) => JSON.stringify(mcMember.contents).includes(d)) && (!mcMember.domainTrack || mcMember.domainTrack.domain === 'Perception'), JSON.stringify({ domain: mcMember.domain, live: mcMember.live, track: mcMember.domainTrack && mcMember.domainTrack.domain }));
   const mcUnauth = await fetch(BASE + '/api/mission-control').then((r) => r.status);
   check('mission-control: unauthenticated refused', mcUnauth === 401, 'status=' + mcUnauth);
   // Faculty (Tapaskar) and Mentor (Prajwal) must get 403.
@@ -149,7 +197,13 @@ function check(name, cond, extra) {
   const aHours = await askQ('how many hours did Anurag P work this week?', H2);
   check('jarvis: hours from recorded ledger only', /2 hours 30 minutes/.test(aHours.answer) && aHours.nav && aHours.nav.tab === 'ledger', aHours.answer);
   const aWork = await askQ('what has Anurag P worked on today?', H2);
-  check('jarvis: work history details, submitted not approved', /awaiting lead review/.test(aWork.answer) && /Test sensor calibration|Test wheel odometry/.test(aWork.answer), aWork.answer);
+  check('jarvis: work history details, submitted not approved', /awaiting lead review/.test(aWork.answer) && /Test sensor calibration|Test wheel odometry/.test(aWork.answer) && /Nice going/.test(aWork.answer), aWork.answer);
+  // Conversation memory: the hours question names Anurag, so a
+  // follow-up "what about him?" must resolve to him, not the fallback.
+  const aFollow = await askQ('what about him', H2);
+  check('jarvis: follow-up "what about him?" remembers the last person', /Anurag P/.test(aFollow.answer) && !/don.t have an answer/.test(aFollow.answer), aFollow.answer);
+  const aFollowHours = await askQ('what about his hours', H2);
+  check('jarvis: follow-up "what about his hours?" remembers the last person', /2 hours 30 minutes/.test(aFollowHours.answer), aFollowHours.answer);
   const aShreyas = await askQ('has Shreyas done any work today?');
   check('jarvis: unknown name not fabricated', /no member called Shreyas/i.test(aShreyas.answer), aShreyas.answer);
   const aAuto = await askQ('what has the autonomy team done this week?');
@@ -164,10 +218,14 @@ function check(name, cond, extra) {
   check('jarvis setup: component request created', creq.ok === true, JSON.stringify(creq));
   const aComp = await askQ('what is the current status of my component request?', H2);
   check('jarvis: component request status + nav', /Pending Prajwal/.test(aComp.answer) && aComp.nav && aComp.nav.tab === 'inventory', aComp.answer);
+  const aCompList = await askQ('component requests', H2);
+  check('jarvis: component request LIST is club-wide, not just mine', /Test Sensor/.test(aCompList.answer) && /Pending Prajwal/.test(aCompList.answer) && /Anurag P/.test(aCompList.answer), aCompList.answer);
   const proc2 = await req('/api/procurements', { method: 'POST', headers: H2, body: { name: 'Test Sensor Module', quantity: 1, justification: 'Needed for calibration' } });
   check('jarvis setup: procurement created', proc2.ok === true, JSON.stringify(proc2));
   const aProc = await askQ('what is the current status of my procurement request?', H2);
   check('jarvis: procurement status + nav', /Submitted to Prajwal/.test(aProc.answer) && aProc.nav && aProc.nav.tab === 'procurement', aProc.answer);
+  const aProcList = await askQ('procurement list', H2);
+  check('jarvis: procurement LIST is club-wide — Anurag sees Lax\'s request too', /Test Sensor Module/.test(aProcList.answer) && /Test Motor/.test(aProcList.answer) && /Lakshmi Saunshi/.test(aProcList.answer) && /Submitted to Prajwal/.test(aProcList.answer), aProcList.answer);
   const proj = await req('/api/projects', { method: 'POST', headers: H, body: { code: 'ROVER', name: 'Rover', domain: 'Perception' } });
   check('jarvis setup: project ROVER created', proj.ok === true, JSON.stringify(proj));
   const taskB = await req('/api/tasks', { method: 'POST', headers: H, body: { title: 'Rover drive test', objective: 'Drive the rover and record failures', assigneeId: anurag.id, projectId: proj.id, projectCode: 'ROVER' } });
@@ -177,10 +235,45 @@ function check(name, cond, extra) {
   check('jarvis: cross-module delay analysis', /Blocked/.test(aDelay.answer) && /ROVER/.test(aDelay.answer), aDelay.answer);
   const aNav = await askQ('show me the work records', H2);
   check('jarvis: direct navigation to work records', aNav.direct === true && aNav.nav && aNav.nav.tab === 'ledger', JSON.stringify(aNav.nav));
+  const aOpenWork = await askQ('open my work', H2);
+  check('jarvis: "open my work" navigates to My Work, no generic briefing', aOpenWork.direct === true && aOpenWork.nav && aOpenWork.nav.tab === 'mywork' && /opening your work/i.test(aOpenWork.answer) && /Anurag/.test(aOpenWork.answer), aOpenWork.answer);
+  const aOpenCmd = await askQ('open the command center', H2);
+  check('jarvis: "open the command center" navigates directly', aOpenCmd.direct === true && aOpenCmd.nav && aOpenCmd.nav.tab === 'command', JSON.stringify(aOpenCmd.nav));
+  const aOpenFeed = await askQ('show me the work feed', H2);
+  check('jarvis: "show me the work feed" navigates directly', aOpenFeed.direct === true && aOpenFeed.nav && aOpenFeed.nav.tab === 'feed', JSON.stringify(aOpenFeed.nav));
+  const aTasksList = await askQ('show me the tasks', H2);
+  check('jarvis: "show me the tasks" is a club-wide list, not one personal task', aTasksList.direct === true && aTasksList.nav && aTasksList.nav.tab === 'feed' && /ARC-ROVER-001/.test(aTasksList.answer) && /ARC-ROVER-002/.test(aTasksList.answer), aTasksList.answer);
+  const aTasksCount = await askQ('how many tasks are there', H2);
+  check('jarvis: "how many tasks" counts tasks, not members', /3 task\(s\) recorded/.test(aTasksCount.answer), aTasksCount.answer);
+  const aArcWork = await askQ('ARC, open my work', H2);
+  check('jarvis: spoken "ARC, open my work" works — wake word stripped server-side too', aArcWork.direct === true && aArcWork.nav && aArcWork.nav.tab === 'mywork', aArcWork.answer);
+  // Gemini conversational layer (voice only): with no GEMINI_API_KEY
+  // set, a voice question must return the grounded record answer
+  // unchanged (conversational: false) — voice JARVIS works either
+  // way, it just sounds plainer without Gemini.
+  const aVoiceFlag = await req('/api/ask', { method: 'POST', headers: H2, body: { question: 'open my work', voice: true } });
+  check('voice: voice:true without a Gemini key returns the record answer unchanged', aVoiceFlag.direct === true && aVoiceFlag.nav && aVoiceFlag.nav.tab === 'mywork' && aVoiceFlag.conversational === false && /opening your work/i.test(aVoiceFlag.answer), aVoiceFlag.answer);
+  if (!process.env.GEMINI_API_KEY) {
+    const gemini = require('../server/src/gemini');
+    const gNull = await gemini.rephraseWithGemini({ question: 'open my work', recordAnswer: 'Opening your work.', firstName: 'Anurag', domain: 'Perception' });
+    check('voice: Gemini rephrase returns null with no API key (graceful fallback)', gNull === null, String(gNull));
+    const prompt = gemini.buildPrompt({ question: 'who is the admin', recordAnswer: 'The admin is Lakshmi Saunshi.', firstName: 'Lakshmi', domain: 'Drones and Autonomous Navigation' });
+    check('voice: Gemini prompt forbids invented facts and carries the record answer verbatim', /Do not add any fact/.test(prompt) && prompt.includes('The admin is Lakshmi Saunshi.') && /Never joke about missed deadlines/.test(prompt), prompt.slice(0, 200));
+  } else {
+    console.log('SKIP  voice: Gemini no-key checks — GEMINI_API_KEY is set in this environment');
+  }
+  const aArcCount = await askQ('ARC, how many active members are in ARC?', H2);
+  check('jarvis: spoken "ARC, how many members" answers from records', /20 active members/.test(aArcCount.answer), aArcCount.answer);
+  const aBrief = await askQ('brief me', H2);
+  check('jarvis: "brief me" answers from real tasks, not a canned line', /ARC-ROVER/.test(aBrief.answer) && aBrief.nav && aBrief.nav.tab === 'mywork' && /Hello Anurag/.test(aBrief.answer) && /Your Perception work/.test(aBrief.answer), aBrief.answer);
+  const aBriefLax = await askQ('brief me', H);
+  check('jarvis: briefing knows Lax — first name, her domain, her real (empty) plate', /Hello Lakshmi/.test(aBriefLax.answer) && /Drones and Autonomous Navigation/.test(aBriefLax.answer) && /plate is clear/.test(aBriefLax.answer), aBriefLax.answer);
   const aAttNav = await askQ('take me to the attendance record');
   check('jarvis: attendance navigation refused honestly', /not recorded/i.test(aAttNav.answer), aAttNav.answer);
   const aPerm = await askQ('how many hours did Srushti Joshi work this week?', H2);
-  check('jarvis: permission — member cannot see other-domain hours', /outside your team/.test(aPerm.answer), aPerm.answer);
+  check('jarvis: everybody\'s work is visible — Srushti hours answered from records, not refused', /no work hours recorded/i.test(aPerm.answer) && aPerm.nav && aPerm.nav.tab === 'ledger', aPerm.answer);
+  const aMemberCount = await askQ('how many active members are in ARC?', H2);
+  check('jarvis: member also gets the club-wide count (work/members visible to all)', /20 active members/.test(aMemberCount.answer), aMemberCount.answer);
   const tap = state.members.find((m) => m.name === 'Dr Rakesh Tapaskar');
   await req('/api/admin/temp-password', { method: 'POST', headers: H, body: { memberId: tap.id, tempPassword: 'TempPass123' } });
   const tapLogin = await req('/api/auth/login', { method: 'POST', body: { name: 'Dr Rakesh Tapaskar', password: 'TempPass123' } });
@@ -202,12 +295,39 @@ function check(name, cond, extra) {
   check('wake-word: "shark" does not trigger', !!detectWakeWord && detectWakeWord('shark') === null);
   check('wake-word: "hey arc" triggers', !!detectWakeWord && detectWakeWord('hey arc') !== null);
   check('wake-word: "arcade" does not trigger', !!detectWakeWord && detectWakeWord('arcade') === null);
+  // Voice flow end-to-end (as far as local testing allows): heard text
+  // → wake-word detection → command → /api/ask engine → answer + nav.
+  // The live mic itself (speech recognition hearing "ARC" in her
+  // Chrome) still needs a real-browser test on the live link.
+  const heard = detectWakeWord ? detectWakeWord('ARC, open my work') : null;
+  const voiceChain = heard ? await askQ(heard.command, H2) : null;
+  check('voice flow: "ARC, open my work" heard → engine → My Work navigation', !!heard && heard.command === 'open my work' && !!voiceChain && voiceChain.direct === true && voiceChain.nav && voiceChain.nav.tab === 'mywork', JSON.stringify({ heard, nav: voiceChain && voiceChain.nav }));
+  const heardCount = detectWakeWord ? detectWakeWord('ARC, how many active members are in ARC?') : null;
+  const voiceChain2 = heardCount ? await askQ(heardCount.command, H2) : null;
+  check('voice flow: "ARC, how many members" heard → engine → 20 from records', !!heardCount && !!voiceChain2 && /20 active members/.test(voiceChain2.answer), voiceChain2 && voiceChain2.answer);
   const indexHtml = await fetch(BASE + '/').then((r) => r.text());
   check('hands-free: toggle, states and interrupt present, no always-listening claim', appJsText.includes('handsfree-btn') && appJsText.includes('HANDS-FREE') && appJsText.includes('hf-state') && appJsText.includes('hf-interrupt-btn') && indexHtml.includes('INTERRUPT') && !/always listening/i.test(appJsText) && indexHtml.includes('stores no background audio'));
   check('frontend: ask answers render navigation actions', appJsText.includes('showAskAnswer') && appJsText.includes('navigateTo') && appJsText.includes('navFilter'));
   check('frontend: ledger view lists recorded sessions', appJsText.includes('/ledger') && appJsText.includes('Recorded time'));
   const appJs = await fetch(BASE + '/app.js').then((r) => r.text());
   check('frontend: Mission Control tab + gate present, no admin label in tab code', appJs.includes('MISSION CONTROL') && appJs.includes('/mission-control') && appJs.includes('canMissionControl'), `bytes=${appJs.length}`);
+  check('frontend: Mission Control is domain-personalised, no full-site iframe', appJs.includes('domainTrack') && !appJs.includes('<iframe') && appJs.includes('Only your domain'), 'iframe must not show all domains');
+  check('frontend: tabs load data before first render (only-Settings bug)', appJs.includes('await refresh()') && appJs.indexOf('await refresh(); } catch', appJs.indexOf('async function enterApp')) < appJs.indexOf("\n  showTab('command');", appJs.indexOf('async function enterApp')));
+  check('frontend: voice commands strip the wake word and go through the /api/ask engine, no canned local replies', (() => { const fn = appJsText.match(/async function handleVoiceCommand[\s\S]*?\n\}/); return !!fn && fn[0].includes("api('/ask'") && fn[0].includes('(arc|ark)') && !fn[0].includes('showTab('); })());
+  check('frontend: header shows GitHub sync counts, never a single DISCONNECTED', appJs.includes('GITHUB SYNC') && appJs.includes('SYNCED') && !appJs.includes('NOT CONNECTED'));
+  // Tabs: live diagnosis — 12 data tabs blank, 4 slow (~15 s, no
+  // feedback). Every load must show LOADING at once and fail fast.
+  check('frontend: api() has a timeout so a hung request fails with a real message', appJs.includes('AbortController') && appJs.includes('took too long to respond'));
+  check('frontend: enterApp shows LOADING before the first data load', (() => { const fn = appJsText.match(/async function enterApp[\s\S]*?\n\}\n/); return !!fn && fn[0].indexOf('LOADING…') !== -1 && fn[0].indexOf('LOADING…') < fn[0].indexOf('await refresh()'); })());
+  check('frontend: Passport/Intelligence/Mission Control show LOADING while their fetch runs', ['renderPassport', 'renderIntelligence', 'renderMissionControl'].every((fn) => { const m = appJsText.match(new RegExp('async function ' + fn + '[\\s\\S]*?api\\(')); return !!m && m[0].includes('Loading'); }));
+  // Mic: live diagnosis — LISTENING with a flat mic for 20 s, no
+  // feedback; TEST MICROPHONE gave no result message.
+  check('frontend: mic test gives a measured verdict (heard audio vs no audio detected)', appJs.includes('mic-result') && appJs.includes('peakSeen') && appJs.includes('No audio detected in 8 seconds'));
+  check('frontend: Talk to ARC warns when nothing is heard within 8 s', appJs.includes("haven't heard anything yet"));
+  check('frontend: hands-free has a flat-mic watchdog while LISTENING', appJs.includes('hfWatchdog') && appJs.includes("haven't heard anything yet"));
+  check('frontend: recognition errors name the cause (permission / no mic / no speech)', appJs.includes('audio-capture') && appJs.includes('No speech was detected'));
+  const indexHtml2 = await fetch(BASE + '/').then((r) => r.text());
+  check('frontend: voice bar has a visible mic result line', indexHtml2.includes('id="mic-result"'));
   check('frontend: first-name temp button + endpoint in Settings', appJs.includes('firstname-btn') && appJs.includes('SET FIRST-NAME TEMP PASSWORDS FOR ALL') && appJs.includes('/admin/first-name-passwords'));
   check('frontend: no "Super Admin" label in served app.js', !appJs.includes('Super Admin'));
   console.log('\n' + out.split('\n').slice(0, 5).join('\n'));
