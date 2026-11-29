@@ -31,7 +31,7 @@ function check(name, cond, extra) {
 
 server.listen(PORT, async () => {
   try {
-    for (let i = 0; i < 40; i++) { try { await fetch(BASE + '/api/health'); break; } catch (_) { await new Promise((r) => setTimeout(r, 250)); } }
+    for (let i = 0; i < 120; i++) { try { await fetch(BASE + '/api/health'); break; } catch (_) { await new Promise((r) => setTimeout(r, 250)); } }
     const health = await req('/api/health');
     check('vercel entry: health', health.ok === true);
     const root = await fetch(BASE + '/').then((r) => r.text());
@@ -45,6 +45,10 @@ server.listen(PORT, async () => {
     const H = { Authorization: 'Bearer ' + boot.token };
     const badPw = await req('/api/auth/login', { method: 'POST', body: { name: 'Lakshmi Saunshi', password: 'nope12345' } });
     check('vercel entry: wrong password rejected', badPw.status === 401);
+    const laxFirst = await req('/api/auth/login', { method: 'POST', body: { name: 'Lakshmi Saunshi', password: 'Lakshmi' } });
+    check('vercel entry: Lax has NO first-name password', laxFirst.status === 401);
+    const anuragFirst = await req('/api/auth/login', { method: 'POST', body: { name: 'Anurag P', password: 'Anurag' } });
+    check('vercel entry: first-name temp logs member in, mustChange', anuragFirst.ok === true && anuragFirst.mustChange === true, JSON.stringify(anuragFirst));
     const state = await req('/api/state', { headers: H });
     const chid = (state.members || []).find((m) => m.name === 'Chidanand Karennavar');
     check('vercel entry: Chidanand Second Admin rank 2', chid && chid.rank === 2 && chid.role === 'admin');
@@ -53,6 +57,18 @@ server.listen(PORT, async () => {
     check('vercel entry: task created', task.ok === true && /^ARC-ROVER-\d+$/.test(task.key || ''), task.key || JSON.stringify(task));
     const unauth = await fetch(BASE + '/api/state').then((r) => r.status);
     check('vercel entry: unauthenticated state refused', unauth === 401, 'status=' + unauth);
+    const mc = await req('/api/mission-control', { headers: H });
+    check('vercel entry: mission-control allowed for Lax', mc.ok === true && mc.url === 'https://chidanand26.github.io/ARC-club/', JSON.stringify(mc.url));
+    const askCounts = await req('/api/ask', { method: 'POST', headers: H, body: { question: 'how many active members are in ARC?' } });
+    check('vercel entry: JARVIS club count from real DB', /20/.test(askCounts.answer) && askCounts.nav && askCounts.nav.tab === 'members', askCounts.answer);
+    const askAtt = await req('/api/ask', { method: 'POST', headers: H, body: { question: 'whose attendance is the lowest this semester?' } });
+    check('vercel entry: JARVIS attendance honestly unavailable', /not recorded/i.test(askAtt.answer), askAtt.answer);
+    const askHours = await req('/api/ask', { method: 'POST', headers: H, body: { question: 'how many hours did I work this week?' } });
+    check('vercel entry: JARVIS hours — none recorded, not guessed', /no work hours recorded/i.test(askHours.answer), askHours.answer);
+    const askNav = await req('/api/ask', { method: 'POST', headers: H, body: { question: 'show me the work records' } });
+    check('vercel entry: JARVIS direct navigation to ledger', askNav.direct === true && askNav.nav && askNav.nav.tab === 'ledger', JSON.stringify(askNav.nav));
+    const mcUnauth = await fetch(BASE + '/api/mission-control').then((r) => r.status);
+    check('vercel entry: mission-control unauthenticated refused', mcUnauth === 401, 'status=' + mcUnauth);
     console.log(process.exitCode ? 'VERCEL SMOKE TEST: FAILURES ABOVE' : 'VERCEL SMOKE TEST: ALL PASS');
   } finally {
     server.close();

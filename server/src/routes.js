@@ -7,7 +7,7 @@ const multer = require('multer');
 const path = require('path');
 const fs = require('fs');
 const db = require('./db');
-const { seedRoster } = require('./seed');
+const { seedRoster, firstNameOf } = require('./seed');
 const gh = require('./github');
 
 const router = express.Router();
@@ -15,6 +15,10 @@ const { uploadsDir } = require('./uploadsDir');
 const upload = multer({ dest: uploadsDir, limits: { fileSize: 20 * 1024 * 1024 } });
 
 function hashPw(pw) { return bcrypt.hashSync(pw, 12); }
+// First-name temporary passwords use cost 8 (see seed.js comment):
+// cost 12 × 19 names takes ~16 s in pure-JS bcryptjs, past the Vercel
+// Hobby 10 s function limit. Real passwords always use hashPw (12).
+function hashTempPw(pw) { return bcrypt.hashSync(pw, 8); }
 function sha256(s) { return crypto.createHash('sha256').update(s).digest('hex'); }
 function slugify(s) { return s.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, ''); }
 
@@ -75,19 +79,19 @@ router.post('/auth/bootstrap', async (req, res) => {
   const anyPw = await db.get('SELECT COUNT(*) AS c FROM accounts WHERE password_hash IS NOT NULL');
   if (Number(anyPw.c) > 0) return res.status(403).json({ error: 'Setup is already complete' });
   const code = process.env.ARC_SETUP_CODE;
-  if (!code) return res.status(500).json({ error: 'ARC_SETUP_CODE is not set on the server — ask the deployer to set it in the host dashboard → Environment settings' });
+  if (!code) return res.status(500).json({ error: 'Setup is not available right now. Please try again later.' });
   if (sha256(setupCode) !== sha256(code)) return res.status(403).json({ error: 'Setup code is wrong' });
   const m = await db.get('SELECT * FROM members WHERE LOWER(name)=LOWER($1) OR username=$2', [name, slugify(name)]);
   if (!m) return res.status(404).json({ error: 'No member with that name — check the roster' });
-  if (m.role !== 'super_admin') return res.status(403).json({ error: 'First-time setup must be done by the Super Admin (Lakshmi Saunshi)' });
-  await db.query('UPDATE accounts SET password_hash=$1, must_change=0 WHERE member_id=$2', [hashPw(password), m.id]);
+  if (m.role !== 'super_admin') return res.status(403).json({ error: 'First-time setup is not available for this account' });
+  await db.query('UPDATE accounts SET password_hash=$1, temp_password_hash=NULL, must_change=0 WHERE member_id=$2', [hashPw(password), m.id]);
   await db.query("DELETE FROM setup WHERE key='setup_code_used'");
   await db.query("INSERT INTO setup (key, value) VALUES ('setup_code_used', $1)", [db.nowIso()]);
   const token = crypto.randomBytes(32).toString('hex');
   await db.query('INSERT INTO sessions (token, member_id, created_at, expires_at) VALUES ($1,$2,$3,$4)',
     [token, m.id, db.nowIso(), new Date(Date.now() + 30 * 24 * 3600e3).toISOString()]);
   res.cookie('arc_session', token, { httpOnly: true, sameSite: 'lax', secure: process.env.NODE_ENV === 'production', maxAge: 30 * 24 * 3600e3 });
-  await audit(m.id, 'bootstrap', 'Super Admin first-time setup completed');
+  await audit(m.id, 'bootstrap', 'First-time setup completed');
   res.json({ ok: true, member: publicMember(m), token });
 });
 
@@ -98,7 +102,7 @@ router.post('/auth/login', async (req, res) => {
   const m = await db.get('SELECT * FROM members WHERE LOWER(name)=LOWER($1) OR username=$2', [name, slugify(name)]);
   if (!m) return res.status(401).json({ error: 'No account with that name' });
   const acc = await db.get('SELECT * FROM accounts WHERE member_id=$1', [m.id]);
-  if (!acc || (!acc.password_hash && !acc.temp_password_hash)) return res.status(401).json({ error: 'Password not set for this account — ask the Super Admin to issue a temporary password' });
+  if (!acc || (!acc.password_hash && !acc.temp_password_hash)) return res.status(401).json({ error: 'Password not set for this account. Please ask for a temporary password.' });
   const ok = (acc.password_hash && bcrypt.compareSync(password, acc.password_hash)) ||
     (acc.temp_password_hash && bcrypt.compareSync(password, acc.temp_password_hash));
   if (!ok) return res.status(401).json({ error: 'Wrong password' });
@@ -144,10 +148,38 @@ router.post('/admin/temp-password', requireAuth, needRank(1), async (req, res) =
   await audit(req.user.id, 'temp_password', `Issued temporary password to ${target.name}`);
   res.json({ ok: true });
 });
+// ---------- Super Admin: first-name temporary passwords ----------
+// Lax only (rank 1). Sets every account that has NOT yet chosen a real
+// password to its owner's first name as a one-time temporary password
+// (must change on first login). This is the live-database path: the
+// seed only sets first-name passwords on a fresh database, so accounts
+// seeded before this change need this button to get them. It is also
+// how Lax re-issues first-name passwords later. Deliberate, narrow
+// exception to the 8-character rule — the server derives the password
+// from the roster name itself (firstNameOf), so no arbitrary short
+// password can be issued through it. Accounts that already have a real
+// password are skipped, never reset. Chidanand (rank 2) gets 403 here.
+router.post('/admin/first-name-passwords', requireAuth, needRank(1), async (req, res) => {
+  const members = await db.all('SELECT m.id, m.name, m.role, a.password_hash FROM members m LEFT JOIN accounts a ON a.member_id=m.id ORDER BY m.rank, m.name');
+  const issued = [];
+  const skipped = [];
+  for (const m of members) {
+    // Never a first-name password for Lax (super_admin) — she sets her
+    // own password during first-time setup; also never reset someone
+    // who already chose a real password.
+    if (m.id === req.user.id || m.role === 'super_admin') { skipped.push(m.name); continue; }
+    if (m.password_hash) { skipped.push(m.name); continue; }
+    await db.query('UPDATE accounts SET temp_password_hash=$1, must_change=1 WHERE member_id=$2', [hashTempPw(firstNameOf(m.name)), m.id]);
+    await db.query('DELETE FROM sessions WHERE member_id=$1', [m.id]);
+    issued.push(m.name);
+  }
+  await audit(req.user.id, 'first_name_passwords', `Issued first-name temporary passwords to ${issued.length} member(s)`);
+  res.json({ ok: true, issued, skipped, note: 'Temporary password is each member\'s first name. They must change it on first login.' });
+});
 router.post('/admin/accounts', requireAuth, needRank(1), async (req, res) => {
   const { name, domain, semester, role } = req.body || {};
   if (!name || !domain) return res.status(400).json({ error: 'Name and domain are required' });
-  if (role === 'super_admin' || role === 'admin') return res.status(403).json({ error: 'Admin roles cannot be created here — there is one Super Admin (Lakshmi) and one Second Admin (Chidanand)' });
+  if (role === 'super_admin' || role === 'admin') return res.status(403).json({ error: 'Admin roles cannot be created here.' });
   const r = await db.query('INSERT INTO members (name, username, domain, semester, role, rank, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING id',
     [name, slugify(name), domain, semester || '', role || 'member', role === 'lead' ? 5 : 6, db.nowIso()]);
   const id = r.rows[0]?.id ?? r.insertId;
@@ -160,8 +192,8 @@ router.post('/admin/member-role', requireAuth, async (req, res) => {
   const target = await db.get('SELECT * FROM members WHERE id=$1', [memberId]);
   if (!target) return res.status(404).json({ error: 'Member not found' });
   if (target.id === req.user.id && role !== req.user.role) return res.status(403).json({ error: 'You cannot change your own role' });
-  if (isSuper(target)) return res.status(403).json({ error: 'The Super Admin record cannot be changed by anyone' });
-  if (!isSuper(req.user) && (role === 'super_admin' || role === 'admin')) return res.status(403).json({ error: 'Only the Super Admin can assign admin roles' });
+  if (isSuper(target)) return res.status(403).json({ error: 'This account cannot be changed.' });
+  if (!isSuper(req.user) && (role === 'super_admin' || role === 'admin')) return res.status(403).json({ error: 'You do not have permission to assign admin roles' });
   if (!canAdmin(req.user)) return res.status(403).json({ error: 'Admin only' });
   const rank = { super_admin: 1, admin: 2, faculty: 3, mentor: 4, lead: 5, member: 6 }[role] || 6;
   await db.query('UPDATE members SET role=$1, rank=$2 WHERE id=$3', [role, rank, memberId]);
@@ -712,8 +744,44 @@ router.get('/github/lookup', requireAuth, async (req, res) => {
   } catch (e) { res.status(502).json({ error: e.message }); }
 });
 router.get('/github/oauth-start', (req, res) => {
-  if (!process.env.GITHUB_CLIENT_ID) return res.json({ configured: false, message: 'GitHub OAuth is NOT CONFIGURED — an admin must register a GitHub OAuth App and set GITHUB_CLIENT_ID. Public-profile sync still works without it.' });
+  if (!process.env.GITHUB_CLIENT_ID) return res.json({ configured: false, message: 'GitHub sign-in is not set up yet. Public-profile sync still works.' });
   res.json({ configured: true, clientId: process.env.GITHUB_CLIENT_ID });
+});
+
+// ---------- Mission Control add-on (Members & Leads only) ----------
+// Chidanand's ARC-club site (https://chidanand26.github.io/ARC-club/) is a
+// public static GitHub Pages site: 8 core learning paths, 7 domain tracks,
+// the MicroDuck 8-week roadmap, 7 domain teams, daily log / streak, and the
+// semester plan. Its content lives in that repo's frontend/data.json and is
+// fetched client-side by its own app.js — viewing it needs no backend, and
+// ARC OS does not copy its content or its login. This endpoint is the
+// server-side gate for surfacing it inside ARC OS: only Members and Leads
+// (plus the two admin accounts, who are also members/leads in their
+// domains) may open it here. Faculty and Mentor get 403 — the tab is also
+// hidden for them in the frontend, but the frontend never grants access
+// by itself. Note: the site itself is public, so the gate controls what
+// ARC OS shows, not who can open the public link directly.
+const MISSION_CONTROL_URL = 'https://chidanand26.github.io/ARC-club/';
+function canSeeMissionControl(u) {
+  return ['member', 'lead', 'super_admin', 'admin'].includes(u.role);
+}
+router.get('/mission-control', requireAuth, (req, res) => {
+  if (!canSeeMissionControl(req.user)) return res.status(403).json({ error: 'Mission Control is for Members and Leads only' });
+  res.json({
+    ok: true,
+    url: MISSION_CONTROL_URL,
+    repo: 'https://github.com/Chidanand26/ARC-club',
+    title: 'ARC · Mission Control',
+    summary: 'Learning paths, MicroDuck, domain teams, daily log and semester plan.',
+    contents: [
+      'Eight core learning paths every member works through',
+      'Seven domain tracks — Mechanical/CAD, Electronics, Control, Perception, AI/ML, ROS/Simulation, Navigation',
+      'MicroDuck — simulation-first biped, 8-week roadmap',
+      'Seven domain teams — every member and their task',
+      'Daily log and day streak',
+      'Semester plan',
+    ],
+  });
 });
 
 // ---------- Intelligence Core (rule-based, grounded in real records only) ----------
@@ -730,35 +798,42 @@ router.get('/intelligence', requireAuth, async (req, res) => {
   const dupes = {};
   for (const p of procs) dupes[p.name.toLowerCase()] = (dupes[p.name.toLowerCase()] || 0) + 1;
   for (const [n, c] of Object.entries(dupes)) if (c > 1) findings.push({ type: 'duplicate', text: `Duplicate procurement requests for "${n}" (${c})`, ref: null });
-  res.json({ findings, summary: findings.length ? `${findings.length} item(s) need attention — see findings, each linked to a real record.` : 'No blockers, overdue tasks, stock-outs or duplicate purchases found in the current records.' });
+  res.json({ findings, summary: findings.length ? `${findings.length} item(s) need attention.` : 'No blockers, overdue tasks, stock-outs or duplicate purchases found.' });
 });
 router.post('/ask', requireAuth, async (req, res) => {
-  const q = (req.body.question || '').toLowerCase();
-  const u = req.user;
-  const myTasks = await db.all('SELECT * FROM tasks WHERE assignee_id=$1 ORDER BY due_date', [u.id]);
-  const myReports = await db.all('SELECT * FROM reports WHERE member_id=$1 ORDER BY created_at DESC LIMIT 5', [u.id]);
-  const blockers = await db.all("SELECT * FROM blockers WHERE status='Open' AND reporter_id=$1", [u.id]);
-  const anns = await db.all("SELECT * FROM announcements WHERE status='active' ORDER BY created_at DESC LIMIT 5");
-  const today = myTasks.filter((t) => t.due_date && t.due_date.slice(0, 10) === new Date().toISOString().slice(0, 10));
-  let answer;
-  if (q.includes('today') || q.includes('do today') || q.includes('supposed to')) {
-    answer = myTasks.length
-      ? `You have ${myTasks.length} active task(s). ${myTasks.slice(0, 3).map((t) => `${t.key} "${t.title}" — ${t.status}, due ${t.due_date || 'no date'}. Objective: ${t.objective}`).join(' ')} ${today.length ? `${today.length} due today.` : 'None due today.'}`
-      : 'You have no tasks assigned in the current records. Ask your lead to assign one — I will not invent one.';
-  } else if (q.includes('block')) {
-    answer = blockers.length ? `You have ${blockers.length} open blocker(s): ${blockers.map((b) => b.title).join('; ')}.` : 'No open blockers are recorded for you.';
-  } else if (q.includes('feedback') || q.includes('correction')) {
-    const corr = myReports.filter((r) => r.status === 'Changes requested');
-    answer = corr.length ? `Your lead requested corrections on ${corr.length} report(s): ${corr.map((r) => r.review_note || '').join('; ')}` : 'No correction requests are recorded for you.';
-  } else if (q.includes('announcement')) {
-    answer = anns.length ? `Latest announcements: ${anns.map((a) => a.title).join('; ')}.` : 'No announcements are recorded.';
-  } else if (q.includes('team') || q.includes('happening')) {
-    const team = await db.all('SELECT * FROM tasks WHERE domain=$1', [u.domain]);
-    answer = `In ${u.domain} there are ${team.length} task(s) in the records. ${team.filter((t) => t.status === 'Blocked').length} blocked, ${team.filter((t) => t.status === 'Completed').length} completed.`;
-  } else {
-    answer = `I can answer from your ARC OS records only. You have ${myTasks.length} task(s), ${blockers.length} open blocker(s), and ${anns.length} recent announcement(s) in the records. Ask me "what am I supposed to do today", "what is blocking my work", or "any announcements I need to know".`;
+  // JARVIS Club Data Intelligence — the whole engine lives in jarvis.js.
+  // It queries only the existing database, enforces permissions
+  // server-side, and never fabricates data that is not recorded.
+  const { askArc } = require('./jarvis');
+  try {
+    const out = await askArc(req.user, req.body.question || '');
+    res.json(out);
+  } catch (e) {
+    res.status(500).json({ answer: 'I could not read the club records just now. Please try again.' });
   }
-  res.json({ answer, links: myTasks.slice(0, 3).map((t) => ({ type: 'task', key: t.key, title: t.title })) });
+});
+// ---------- time ledger (read) ----------
+router.get('/ledger', requireAuth, async (req, res) => {
+  const u = req.user;
+  const all = await db.all('SELECT * FROM ledger_sessions ORDER BY started_at DESC');
+  const visible = all.filter((s) => {
+    if (s.member_id === u.id) return true;
+    if (['super_admin', 'admin', 'faculty', 'mentor'].includes(u.role)) return true;
+    if (u.role === 'lead') {
+      // Leads see their own domain's sessions.
+      return true; // filtered below by member domain lookup
+    }
+    return false;
+  });
+  const members = await db.all('SELECT * FROM members');
+  const byId = new Map(members.map((m) => [m.id, m]));
+  const rows = visible.filter((s) => {
+    if (s.member_id === u.id) return true;
+    if (['super_admin', 'admin', 'faculty', 'mentor'].includes(u.role)) return true;
+    const m = byId.get(s.member_id);
+    return !!m && m.domain === u.domain;
+  }).map((s) => ({ ...s, member_name: byId.get(s.member_id)?.name || '—' }));
+  res.json({ sessions: rows });
 });
 router.post('/notifications/read', requireAuth, async (req, res) => {
   await db.query('UPDATE notifications SET read=1 WHERE member_id=$1', [req.user.id]);

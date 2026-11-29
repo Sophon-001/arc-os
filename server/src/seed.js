@@ -5,9 +5,34 @@
 //   Dr Rakesh Tapaskar — Faculty. Prajwal — Mentor.
 //   5th-sem members — Domain Leads. 3rd-sem members — Members.
 //   Control Systems has NO 5th-sem lead: lead is honestly "Not decided".
-// No passwords are seeded here. Passwords are set only via the one-time
-// setup code (Lax, first) and one-time temporary passwords issued by Lax.
+// Temporary passwords (Lax, for now): every account EXCEPT Lakshmi
+// Saunshi's starts with its owner's FIRST NAME as a one-time temporary
+// password, and must change it on first login. Lax is the exception:
+// no password for her is seeded or hardcoded anywhere — she sets her
+// own password herself during first-time setup with the setup code.
+// First names are deliberately short — only 4 of the other 19 are
+// 8+ characters — so the first-name flow is a deliberate, narrow
+// exception to the 8-character rule: the server only ever issues the
+// member's own first name, never an arbitrary short password (arbitrary
+// temporary passwords still need 8+ characters). No passwords are
+// written here in plain text — only bcrypt hashes. First-name
+// temporary hashes use cost 8, not 12: bcryptjs is pure JS, and
+// cost 12 × 19 names takes ~16 s — enough to exceed the Vercel Hobby
+// 10 s function limit on a fresh database. Cost is not the security
+// boundary here: the temporary password is the member's own first
+// name, single-use, and must be changed on first login. Real
+// passwords (setup, change, arbitrary temporary passwords) still use
+// cost 12 via hashPw in routes.js.
+const bcrypt = require('bcryptjs');
 const db = require('./db');
+
+// First name of a roster name. Strips a leading title ("Dr Rakesh
+// Tapaskar" → "Rakesh", never "Dr"). All 20 roster first names are
+// unique, so a first name identifies exactly one account.
+function firstNameOf(name) {
+  const cleaned = String(name || '').trim().replace(/^Dr\.?\s+/i, '');
+  return cleaned.split(/\s+/)[0] || '';
+}
 
 const ROSTER = [
   // name, username, domain, semester, role, rank, github, photo
@@ -56,7 +81,16 @@ async function seedRoster() {
       [name, username, domain, semester, role, rank, github, photo, lead, db.nowIso()]
     );
     const id = r.rows[0] ? r.rows[0].id : r.insertId;
-    await db.query('INSERT INTO accounts (member_id, password_hash, must_change) VALUES ($1, NULL, 0)', [id]);
+    // First-name temporary password (see header comment). must_change=1
+    // forces a new password on first login; the hash is never the name
+    // in plain text. EXCEPTION: Lakshmi Saunshi (super_admin) gets NO
+    // temporary password at all — no password for her is seeded or
+    // hardcoded anywhere. She sets her own password herself during
+    // first-time setup with the setup code; bootstrap clears any
+    // temporary password for her as well.
+    const tempHash = role === 'super_admin' ? null : bcrypt.hashSync(firstNameOf(name), 8);
+    await db.query('INSERT INTO accounts (member_id, password_hash, temp_password_hash, must_change) VALUES ($1, NULL, $2, $3)',
+      [id, tempHash, tempHash ? 1 : 0]);
   }
   // Starter lab resources (no fictional stock — inventory starts empty).
   for (const [name, kind, location] of [
@@ -71,4 +105,4 @@ async function seedRoster() {
   return { seeded: true, count: ROSTER.length };
 }
 
-module.exports = { ROSTER, DOMAINS, seedRoster };
+module.exports = { ROSTER, DOMAINS, seedRoster, firstNameOf };

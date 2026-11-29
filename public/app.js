@@ -20,17 +20,128 @@ function jarvisVoice() {
   const pref = vs.filter((v) => /en[-_]GB/i.test(v.lang) && /male|daniel|george|arthur|brian/i.test(v.name));
   return pref[0] || vs.find((v) => /en[-_]GB/i.test(v.lang)) || vs.find((v) => /^en/i.test(v.lang)) || vs[0] || null;
 }
-function speak(text) {
-  if (!voiceOn || !('speechSynthesis' in window)) return;
+function speak(text, onDone) {
+  if (!voiceOn || !('speechSynthesis' in window)) { if (onDone) onDone(); return; }
   speechSynthesis.cancel();
   const u = new SpeechSynthesisUtterance(text);
   const v = jarvisVoice(); if (v) u.voice = v;
   u.rate = 0.92; u.pitch = 0.85;
   u.onstart = () => { speaking = true; document.getElementById('core').classList.add('speaking'); document.getElementById('core-label').textContent = 'SPEAKING'; };
-  u.onend = () => { speaking = false; document.getElementById('core').classList.remove('speaking'); document.getElementById('core-label').textContent = 'ARC'; };
+  u.onend = () => { speaking = false; document.getElementById('core').classList.remove('speaking'); document.getElementById('core-label').textContent = 'ARC'; if (onDone) onDone(); };
+  u.onerror = () => { speaking = false; if (onDone) onDone(); };
   speechSynthesis.speak(u);
 }
 function stopSpeak() { if ('speechSynthesis' in window) speechSynthesis.cancel(); speaking = false; }
+
+// ---------- wake word: "ARC" (hands-free) ----------
+// Browser route: the Web Speech API (continuous recognition) — the same
+// engine ARC OS already uses. Honest limits, shown in the UI:
+//  * In Chrome, SpeechRecognition sends audio to Google's speech service
+//    while hands-free is on. ARC OS itself never stores or uploads
+//    background audio, and it records nothing before the wake word.
+//  * The browser can suspend recognition when the page is hidden or the
+//    tab is inactive — hands-free then shows PAUSED, never "listening".
+//  * It does not work when the site is closed. A native app / dedicated
+//    on-device wake-word engine (e.g. Porcupine) would be needed for
+//    fully on-device, always-on detection; this website cannot do that.
+function detectWakeWord(text) {
+  // Standalone "arc" (or "ark", the common mis-hearing) as its own word.
+  // "archive", "arcade", "shark", "search" must NOT trigger.
+  const t = ' ' + String(text || '').toLowerCase().replace(/[^a-z\s]/g, ' ') + ' ';
+  const m = t.match(/\b(arc|ark)\b\s*(.*)$/);
+  if (!m) return null;
+  return { command: (m[2] || '').trim() };
+}
+let handsFree = false, hfState = 'off', hfRecog = null, hfFollowupUntil = 0, hfPausedByHidden = false;
+function setHfState(s, label) {
+  hfState = s;
+  const el = $('#hf-state'); if (el) { el.hidden = false; el.textContent = 'HANDS-FREE: ' + (label || s.toUpperCase()); }
+  const btn = $('#handsfree-btn'); if (btn) btn.textContent = 'HANDS-FREE: ' + (handsFree ? 'ON' : 'OFF');
+}
+function hfStartRecognizer() {
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!SR) return false;
+  try { if (hfRecog) hfRecog.stop(); } catch (_) {}
+  hfRecog = new SR(); hfRecog.lang = 'en-GB'; hfRecog.continuous = true; hfRecog.interimResults = true;
+  hfRecog.onresult = (ev) => {
+    if (!handsFree || hfState === 'off' || hfState === 'paused') return;
+    if (speaking) return; // do not hear our own voice back
+    const text = Array.from(ev.results).map((r) => r[0].transcript).join(' ');
+    const last = ev.results[ev.results.length - 1];
+    const isFinal = last && last.isFinal;
+    if (hfState === 'standby') {
+      const hit = detectWakeWord(text);
+      if (hit) {
+        setHfState('activated', 'ACTIVATED');
+        const cmd = hit.command;
+        speak("I'm listening.", () => {
+          if (!handsFree) return;
+          setHfState('listening', 'LISTENING');
+          if (cmd) hfHandleCommand(cmd);
+          else hfFollowupUntil = Date.now() + 15000; // wait for the command
+        });
+      }
+      return;
+    }
+    // listening / follow-up window: a final transcript is a command.
+    if ((hfState === 'listening' || Date.now() < hfFollowupUntil) && isFinal && text.trim()) {
+      hfHandleCommand(text.trim());
+    }
+  };
+  hfRecog.onend = () => { if (handsFree && hfState !== 'off' && hfState !== 'paused') { try { hfRecog.start(); } catch (_) {} } };
+  hfRecog.onerror = (ev) => {
+    if (ev.error === 'not-allowed' || ev.error === 'service-not-allowed') {
+      const e = $('#mic-error'); e.hidden = false; e.textContent = 'Hands-free needs microphone permission. Allow the microphone in your browser settings, then try again.';
+      disableHandsFree();
+    }
+  };
+  try { hfRecog.start(); return true; } catch (_) { return false; }
+}
+async function hfHandleCommand(text) {
+  setHfState('processing', 'PROCESSING');
+  hfFollowupUntil = 0;
+  const r = await api('/ask', { method: 'POST', body: { question: text } }).catch(() => null);
+  const reply = r ? r.answer : 'I did not catch that. Please try again.';
+  showAskAnswer($('#jarvis-answer'), r);
+  speak(reply, () => {
+    if (!handsFree) return;
+    if (r && r.direct && r.nav) navigateTo(r.nav);
+    // Follow-up window: the next command needs no wake word.
+    hfFollowupUntil = Date.now() + 10000;
+    setHfState('standby', 'STANDBY — SAY "ARC"');
+    setTimeout(() => { if (handsFree && hfState === 'standby' && Date.now() >= hfFollowupUntil) setHfState('standby', 'STANDBY — SAY "ARC"'); }, 10500);
+  });
+}
+async function enableHandsFree() {
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!SR) { const e = $('#mic-error'); e.hidden = false; e.textContent = 'Hands-free is not supported in this browser — use the Talk button instead.'; return; }
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    stream.getTracks().forEach((t) => t.stop()); // permission only; recognition uses its own mic access
+  } catch (_) {
+    const e = $('#mic-error'); e.hidden = false; e.textContent = 'Hands-free needs microphone permission. Allow the microphone, then try again.';
+    return;
+  }
+  handsFree = true; hfPausedByHidden = false;
+  setHfState('standby', 'STANDBY — SAY "ARC"');
+  if (!hfStartRecognizer()) { disableHandsFree(); return; }
+  speak('Hands-free on. Say ARC when you need me.');
+}
+function disableHandsFree() {
+  handsFree = false; hfFollowupUntil = 0;
+  try { if (hfRecog) hfRecog.stop(); } catch (_) {}
+  stopSpeak();
+  setHfState('off', 'OFF');
+  const el = $('#hf-state'); if (el) el.hidden = true;
+}
+function pauseHandsFree() { if (!handsFree) return; hfPausedByHidden = false; try { if (hfRecog) hfRecog.stop(); } catch (_) {} setHfState('paused', 'PAUSED'); }
+function resumeHandsFree() { if (!handsFree) return; setHfState('standby', 'STANDBY — SAY "ARC"'); hfStartRecognizer(); }
+function interruptJarvis() { stopSpeak(); if (handsFree) { hfFollowupUntil = 0; setHfState('standby', 'STANDBY — SAY "ARC"'); } }
+document.addEventListener('visibilitychange', () => {
+  if (!handsFree) return;
+  if (document.hidden) { hfPausedByHidden = true; try { if (hfRecog) hfRecog.stop(); } catch (_) {} setHfState('paused', 'PAUSED — PAGE HIDDEN'); }
+  else if (hfPausedByHidden) { hfPausedByHidden = false; resumeHandsFree(); }
+});
 async function testMicrophone() {
   const err = $('#mic-error'); err.hidden = true;
   const embedded = window.top !== window.self;
@@ -47,7 +158,7 @@ async function testMicrophone() {
     setTimeout(() => stream.getTracks().forEach((t) => t.stop()), 8000);
   } catch (e) {
     err.hidden = false;
-    err.textContent = `Microphone access was refused (${e.name || 'SecurityError'}) — getUserMedia only works in a secure context. ${embedded ? 'You are in an embedded panel: open this site in a full Chrome tab instead.' : 'Allow the microphone in your browser site settings, then tap Test Microphone again.'}`;
+    err.textContent = embedded ? 'Microphone access was refused. Open this site in a full Chrome tab, not the embedded panel.' : 'Microphone access was refused. Allow the microphone in your browser settings, then try again.';
   }
 }
 function startListening() {
@@ -61,21 +172,52 @@ function startListening() {
     if (ev.results[ev.results.length - 1].isFinal) handleVoiceCommand(text);
   };
   recog.onend = () => { listening = false; $('#talk-btn').textContent = '🎙 TALK TO ARC'; };
-  recog.onerror = (ev) => { const e = $('#mic-error'); e.hidden = false; e.textContent = 'Microphone could not be used (' + (ev.error || 'not-allowed') + ') — check the browser microphone permission, then tap Talk to ARC again.'; };
+  recog.onerror = (ev) => { const e = $('#mic-error'); e.hidden = false; e.textContent = 'Microphone could not be used — check the browser microphone permission, then try again.'; };
   recog.start(); listening = true; $('#talk-btn').textContent = '■ STOP LISTENING';
 }
 async function handleVoiceCommand(text) {
   const t = text.toLowerCase();
   let reply = '';
   if (/brief/.test(t)) { reply = await briefText(); }
+  else if (/mission|learning path/.test(t)) { if (canMissionControl(me)) { showTab('mission'); reply = 'Opening Mission Control.'; } else { reply = 'Mission Control is for Members and Leads only.'; } }
   else if (/task/.test(t)) { showTab('mywork'); reply = 'Showing your tasks.'; }
   else if (/inventory/.test(t)) { showTab('inventory'); reply = 'Opening the club inventory.'; }
   else if (/procurement/.test(t)) { showTab('procurement'); reply = 'Opening procurement.'; }
   else if (/block/.test(t)) { showTab('mywork'); reply = 'Showing your blockers.'; }
   else if (/meeting/.test(t)) { showTab('meetings'); reply = 'Opening meetings.'; }
   else if (/announcement/.test(t)) { showTab('announcements'); reply = 'Opening announcements.'; }
-  else { const r = await api('/ask', { method: 'POST', body: { question: text } }).catch(() => null); reply = r ? r.answer : 'I did not catch that. Please try again.'; }
+  else {
+    const r = await api('/ask', { method: 'POST', body: { question: text } }).catch(() => null);
+    reply = r ? r.answer : 'I did not catch that. Please try again.';
+    if (r) {
+      showAskAnswer($('#jarvis-answer'), r);
+      if (r.direct && r.nav) navigateTo(r.nav);
+    }
+  }
   speak(reply);
+}
+// ---------- direct navigation from JARVIS answers ----------
+// Every /api/ask answer may carry nav {tab, label, filters}. Clicking the
+// action opens the exact tab/record with those filters applied — never
+// just the general dashboard when a specific record exists.
+let navFilter = null, currentTab = 'command';
+function navigateTo(navObj) {
+  if (!navObj) return;
+  navFilter = navObj.filters || {};
+  showTab(navObj.tab);
+}
+function clearNav() { navFilter = null; showTab(currentTab); }
+function navBanner(label) {
+  if (!navFilter || !Object.keys(navFilter).length) return '';
+  const what = label || navFilter.memberName || navFilter.taskKey || navFilter.projectCode || navFilter.period || '';
+  return `<p class="nav-banner">Showing: ${esc(what)} <button onclick="clearNav()">CLEAR</button></p>`;
+}
+function showAskAnswer(el, r) {
+  if (!el || !r) return;
+  el.hidden = false;
+  el.innerHTML = `<p>${esc(r.answer)}</p>` + (r.nav ? `<button id="jarvis-nav-btn">${esc(r.nav.label || 'OPEN')}</button>` : '');
+  const b = el.querySelector('#jarvis-nav-btn');
+  if (b) b.addEventListener('click', () => navigateTo(r.nav));
 }
 async function briefText() {
   const my = (state.tasks || []).filter((t) => t.assignee_id === me.id);
@@ -108,21 +250,25 @@ $('#logout-btn').addEventListener('click', async () => { try { await api('/auth/
 
 async function enterApp(member) {
   me = member;
-  $('#login-screen').hidden = true; $('#app').hidden = false;
-  $('#me-name').textContent = member.name; $('#me-role').textContent = member.role.replace('_', ' ').toUpperCase() + ' · ' + member.domain;
+  // The login screen must disappear completely once signed in.
+  $('#login-screen').hidden = true; $('#session-check').hidden = true; $('#app').hidden = false;
+  $('#me-name').textContent = member.name; $('#me-role').textContent = displayIdentity(member);
   $('#me-photo').src = member.photo || '/assets/logo.png';
-  await refresh();
-  const brief = await briefText();
-  $('#briefing').innerHTML = '<p>' + esc(brief) + '</p>';
-  if (voiceOn) speak('ARC OS online. ' + brief);
   buildTabs();
   showTab('command');
+  try {
+    await refresh();
+    showTab('command'); // re-render now that real data has loaded
+    const brief = await briefText();
+    $('#briefing').innerHTML = '<p>' + esc(brief) + '</p>';
+    if (voiceOn) speak('ARC OS online. ' + brief);
+  } catch (e) { $('#briefing').innerHTML = '<p>Could not load your briefing. Try refreshing the page.</p>'; }
 }
 async function refresh() {
-  const [s, c, w] = await Promise.all([api('/state'), api('/comm'), api('/work')]);
-  state = s; comm = c; work = w;
+  const [s, c, w, led] = await Promise.all([api('/state'), api('/comm'), api('/work'), api('/ledger').catch(() => ({ sessions: [] }))]);
+  state = s; comm = c; work = w; work.ledger = led.sessions || [];
   const gh = (state.members.find((m) => m.github_username) || {});
-  $('#top-status').textContent = `REPOS ${state.members.filter((m) => m.github_username).length} · GITHUB SYNC ${gh.github_status ? gh.github_status.toUpperCase() : 'NOT CONNECTED'} · SESSIONS LIVE — · APPROVALS ${(state.procurements || []).filter((p) => p.stage.includes('Tapaskar')).length}`;
+  $('#top-status').textContent = `REPOS ${state.members.filter((m) => m.github_username).length} · GITHUB SYNC ${gh.github_status ? gh.github_status.toUpperCase() : 'NOT CONNECTED'} · APPROVALS ${(state.procurements || []).filter((p) => p.stage.includes('Tapaskar')).length}`;
 }
 
 // ---------- tabs ----------
@@ -130,19 +276,30 @@ const TABS = [
   ['command', 'COMMAND'], ['mywork', 'MY WORK'], ['feed', 'WORK FEED'], ['announcements', 'ANNOUNCEMENTS'],
   ['meetings', 'MEETINGS'], ['projects', 'PROJECTS'], ['graph', 'GRAPH + SIMULATOR'], ['actions', 'ACTION ITEMS'],
   ['ledger', 'TIME LEDGER'], ['inventory', 'CLUB INVENTORY'], ['procurement', 'PROCUREMENT'], ['passport', 'PASSPORT'],
-  ['intelligence', 'INTELLIGENCE'], ['members', 'MEMBERS'], ['settings', 'SETTINGS'],
+  ['intelligence', 'INTELLIGENCE'], ['mission', 'MISSION CONTROL'], ['members', 'MEMBERS'], ['settings', 'SETTINGS'],
 ];
+// Mission Control (Chidanand's ARC-club site) is an add-on for Members and
+// Leads only. Faculty and Mentor never see the tab — and the server also
+// refuses them at GET /api/mission-control, so hiding the tab is not the
+// only check. The two admin accounts are members/leads in their domains,
+// so they are included here; no admin label is shown anywhere.
+function canMissionControl(m) { return !!m && ['member', 'lead', 'super_admin', 'admin'].includes(m.role); }
 function buildTabs() {
-  $('#tabs').innerHTML = TABS.map(([id, label]) => `<button data-tab="${id}" role="tab">${label}</button>`).join('');
+  $('#tabs').innerHTML = TABS.filter(([id]) => id !== 'mission' || canMissionControl(me)).map(([id, label]) => `<button data-tab="${id}" role="tab">${label}</button>`).join('');
   document.querySelectorAll('#tabs button').forEach((b) => b.addEventListener('click', () => showTab(b.dataset.tab)));
 }
 function showTab(id) {
+  currentTab = id;
+  if (id === 'mission' && !canMissionControl(me)) { const v = $('#view'); v.innerHTML = '<div class="panel"><h3>MISSION CONTROL</h3><p class="dim">Mission Control is for Members and Leads only.</p></div>'; return; }
   document.querySelectorAll('#tabs button').forEach((b) => b.classList.toggle('active', b.dataset.tab === id));
   const v = $('#view');
-  const renderers = { command: renderCommand, mywork: renderMyWork, feed: renderFeed, announcements: renderAnnouncements, meetings: renderMeetings, projects: renderProjects, graph: renderGraph, actions: renderActions, ledger: renderLedger, inventory: renderInventory, procurement: renderProcurement, passport: renderPassport, intelligence: renderIntelligence, members: renderMembers, settings: renderSettings };
+  const renderers = { command: renderCommand, mywork: renderMyWork, feed: renderFeed, announcements: renderAnnouncements, meetings: renderMeetings, projects: renderProjects, graph: renderGraph, actions: renderActions, ledger: renderLedger, inventory: renderInventory, procurement: renderProcurement, passport: renderPassport, intelligence: renderIntelligence, mission: renderMissionControl, members: renderMembers, settings: renderSettings };
   (renderers[id] || renderCommand)(v);
 }
 function memberName(id) { const m = (state.members || []).find((x) => x.id === id); return m ? m.name : '—'; }
+// Displayed identity: domain + semester only. Admin roles are never shown as a label.
+function displayRole(m) { if (!m) return ''; if (m.role === 'super_admin' || m.role === 'admin') return ''; if (m.role === 'lead') return 'Domain Lead'; if (m.role === 'faculty') return 'Faculty'; if (m.role === 'mentor') return 'Mentor'; return 'Member'; }
+function displayIdentity(m) { if (!m) return ''; const seen = new Set(); return [displayRole(m), m.domain, m.semester].filter((x) => x && !seen.has(x.toLowerCase()) && seen.add(x.toLowerCase())).join(' · '); }
 function memberPhoto(m) { return m && m.photo ? `<img class="avatar" src="${esc(m.photo)}" alt="">` : ''; }
 function taskRow(t) {
   return `<tr><td><b>${esc(t.key)}</b><br>${esc(t.title)}</td><td>${esc(memberName(t.assignee_id))}</td><td>${esc(t.status)}</td><td>${esc(t.priority)}</td><td>${esc(t.due_date || '—')}</td><td>${esc(t.objective || '')}</td></tr>`;
@@ -155,18 +312,26 @@ function renderCommand(v) {
     <button onclick="showTab('mywork')">OPEN MY WORK</button></div>
     <div class="panel"><h3>SYSTEM STATUS</h3>
       <p>Members: ${(state.members || []).length} · Projects: ${(state.projects || []).length} · Tasks: ${(state.tasks || []).length} · Blocked: ${open.length}</p>
-      <p>Inventory items: ${(state.components || []).length} (starts empty until real stock is entered) · Procurement requests: ${(state.procurements || []).length}</p>
+      <p>Inventory items: ${(state.components || []).length} · Procurement requests: ${(state.procurements || []).length}</p>
       <p>GitHub: ${(state.members || []).filter((m) => m.github_username).map((m) => esc(m.name) + ' — ' + esc(m.github_username)).join('; ') || 'No member has linked GitHub yet.'}</p>
       <button id="ask-btn">ASK ARC — WHAT SHOULD I DO TODAY?</button> <span id="ask-out"></span></div>
     </div>
-    <div class="panel"><h3>RECENT TIMELINE</h3>${(state.timeline || []).slice(0, 10).map((e) => `<p><span class="mono dim">${esc(e.created_at.slice(0, 10))}</span> <b>${esc(e.kind)}</b> — ${esc(e.title)}</p>`).join('') || '<p class="dim">No events yet — the timeline is append-only and starts empty.</p>'}</div>`;
-  $('#ask-btn').addEventListener('click', async () => { const r = await api('/ask', { method: 'POST', body: { question: 'what am I supposed to do today' } }); $('#ask-out').textContent = r.answer; speak(r.answer); });
+    <div class="panel"><h3>RECENT TIMELINE</h3>${(state.timeline || []).slice(0, 10).map((e) => `<p><span class="mono dim">${esc(e.created_at.slice(0, 10))}</span> <b>${esc(e.kind)}</b> — ${esc(e.title)}</p>`).join('') || '<p class="dim">No events yet.</p>'}</div>
+    ${canMissionControl(me) ? `<div class="panel"><h3>MISSION CONTROL</h3><p class="dim">Learning paths, MicroDuck, domain teams, daily log and semester plan.</p><button onclick="showTab('mission')">OPEN MISSION CONTROL</button></div>` : ''}`;
+  $('#ask-btn').addEventListener('click', async () => { const r = await api('/ask', { method: 'POST', body: { question: 'what am I supposed to do today' } }); showAskAnswer($('#ask-out'), r); speak(r.answer); });
 }
 function renderMyWork(v) {
-  const my = (state.tasks || []).filter((t) => t.assignee_id === me.id);
-  const reports = (work.reports || []).filter((r) => r.member_id === me.id);
-  v.innerHTML = `<div class="panel"><h3>MY ACTIVE WORK</h3>
-    ${my.length ? `<table><tr><th>Task</th><th>Assignee</th><th>Status</th><th>Priority</th><th>Due</th><th>Objective</th></tr>${my.map(taskRow).join('')}</table>` : '<p class="dim">No tasks assigned. Ask your lead — ARC OS will not invent one.</p>'}</div>
+  let my = (state.tasks || []).filter((t) => t.assignee_id === me.id);
+  let banner = '';
+  if (navFilter && navFilter.memberId && navFilter.memberId !== me.id) {
+    my = (state.tasks || []).filter((t) => t.assignee_id === navFilter.memberId);
+    banner = navBanner('Work for ' + (navFilter.memberName || ''));
+  }
+  if (navFilter && navFilter.taskId) { my = (state.tasks || []).filter((t) => t.id === navFilter.taskId); banner = navBanner('Task ' + (navFilter.taskKey || '')); }
+  if (navFilter && navFilter.status) { my = my.filter((t) => t.status === navFilter.status); banner = navBanner('Status: ' + navFilter.status); }
+  const reports = (work.reports || []).filter((r) => r.member_id === (navFilter && navFilter.memberId ? navFilter.memberId : me.id));
+  v.innerHTML = banner + `<div class="panel"><h3>MY ACTIVE WORK</h3>
+    ${my.length ? `<table><tr><th>Task</th><th>Assignee</th><th>Status</th><th>Priority</th><th>Due</th><th>Objective</th></tr>${my.map(taskRow).join('')}</table>` : '<p class="dim">No tasks assigned. Ask your lead.</p>'}</div>
   <div class="panel"><h3>SUBMIT ENGINEERING REPORT</h3>
     <form id="report-form"><label>TASK <select id="rep-task">${my.map((t) => `<option value="${t.id}">${esc(t.key)} — ${esc(t.title)}</option>`).join('')}</select></label>
     <label>WHAT I WORKED ON <textarea id="rep-worked"></textarea></label>
@@ -197,76 +362,116 @@ function renderAnnouncements(v) {
   $('#ann-form').addEventListener('submit', async (ev) => { ev.preventDefault(); try { await api('/announcements', { method: 'POST', body: { title: $('#ann-title').value, message: $('#ann-msg').value, audience: $('#ann-aud').value, audienceValue: me.domain, priority: $('#ann-pri').value, requireAck: true } }); $('#ann-out').textContent = 'Published.'; await refresh(); } catch (e) { $('#ann-out').textContent = e.message; } });
 }
 function renderMeetings(v) {
-  v.innerHTML = `<div class="panel"><h3>MEETINGS — ASYNC FIRST</h3>${(comm.meetings || []).map((m) => `<div class="panel"><b>${esc(m.title)}</b> <span class="tag">${esc(m.kind)}</span> <span class="mono dim">${esc(m.category)} · ${esc(m.status)}</span><p>Purpose: ${esc(m.purpose)}</p><p>Expected outcome: ${esc(m.expected_outcome)}</p></div>`).join('') || '<p class="dim">No meetings yet — the default is async discussion, not a live meeting.</p>'}</div>
+  const hl = navFilter && navFilter.meetingId ? navFilter.meetingId : null;
+  v.innerHTML = (hl ? navBanner('Meeting') : '') + `<div class="panel"><h3>MEETINGS — ASYNC FIRST</h3>${(comm.meetings || []).map((m) => `<div class="panel${m.id === hl ? ' highlight' : ''}"><b>${esc(m.title)}</b> <span class="tag">${esc(m.kind)}</span> <span class="mono dim">${esc(m.category)} · ${esc(m.status)}${m.scheduled_at ? ' · ' + esc(m.scheduled_at.slice(0, 16).replace('T', ' ')) : ' · no confirmed time'}</span><p>Purpose: ${esc(m.purpose)}</p><p>Expected outcome: ${esc(m.expected_outcome)}</p></div>`).join('') || '<p class="dim">No meetings yet.</p>'}</div>
   <div class="panel"><h3>CREATE A MEETING</h3><form id="meet-form"><label>TITLE <input id="meet-title" required></label><label>PURPOSE <textarea id="meet-purpose" required></textarea></label><label>EXPECTED OUTCOME <input id="meet-outcome" required></label><label>TYPE <select id="meet-kind"><option value="async">Asynchronous</option><option value="live">Live</option></select></label><button>CREATE MEETING</button> <span id="meet-out"></span></form></div>
   <div class="panel"><h3>DECISIONS</h3>${(comm.decisions || []).map((d) => `<p><b>${esc(d.title)}</b> — ${esc(d.status)} <span class="dim">${esc(d.reasoning || '')}</span></p>`).join('') || '<p class="dim">No decisions recorded.</p>'}</div>`;
   $('#meet-form').addEventListener('submit', async (ev) => { ev.preventDefault(); try { await api('/meetings', { method: 'POST', body: { title: $('#meet-title').value, purpose: $('#meet-purpose').value, expectedOutcome: $('#meet-outcome').value, kind: $('#meet-kind').value } }); $('#meet-out').textContent = 'Created.'; await refresh(); } catch (e) { $('#meet-out').textContent = e.message; } });
 }
 function renderProjects(v) {
-  v.innerHTML = `<div class="panel"><h3>PROJECTS</h3><table><tr><th>Code</th><th>Name</th><th>Domain</th><th>Status</th></tr>${(state.projects || []).map((p) => `<tr><td>${esc(p.code)}</td><td>${esc(p.name)}</td><td>${esc(p.domain || '')}</td><td>${esc(p.status)}</td></tr>`).join('')}</table>${(state.projects || []).length ? '' : '<p class="dim">No projects yet — create one from My Work / a lead account.</p>'}</div>
-  <div class="panel"><h3>ALL TASKS</h3><table><tr><th>Task</th><th>Assignee</th><th>Status</th><th>Priority</th><th>Due</th><th>Objective</th></tr>${(state.tasks || []).map(taskRow).join('')}</table></div>`;
+  let projs = state.projects || [];
+  let tasks = state.tasks || [];
+  let banner = '';
+  if (navFilter && navFilter.projectId) { projs = projs.filter((p) => p.id === navFilter.projectId); tasks = tasks.filter((t) => t.project_id === navFilter.projectId); banner = navBanner('Project ' + (navFilter.projectCode || '')); }
+  if (navFilter && navFilter.domain) { tasks = tasks.filter((t) => t.domain === navFilter.domain); banner = navBanner(navFilter.domain); }
+  v.innerHTML = banner + `<div class="panel"><h3>PROJECTS</h3><table><tr><th>Code</th><th>Name</th><th>Domain</th><th>Status</th></tr>${projs.map((p) => `<tr><td>${esc(p.code)}</td><td>${esc(p.name)}</td><td>${esc(p.domain || '')}</td><td>${esc(p.status)}</td></tr>`).join('')}</table>${projs.length ? '' : '<p class="dim">No projects yet.</p>'}</div>
+  <div class="panel"><h3>ALL TASKS</h3><table><tr><th>Task</th><th>Assignee</th><th>Status</th><th>Priority</th><th>Due</th><th>Objective</th></tr>${tasks.map(taskRow).join('')}</table></div>`;
 }
 function renderGraph(v) {
   const tasks = state.tasks || [];
-  v.innerHTML = `<div class="panel"><h3>DEPENDENCY GRAPH</h3><svg viewBox="0 0 600 220" style="width:100%">${tasks.slice(0, 8).map((t, i) => `<g><circle cx="${60 + i * 65}" cy="110" r="22" fill="none" stroke="#56d9ff"/><text x="${60 + i * 65}" y="114" text-anchor="middle" fill="#e8f0f8" font-size="9">${esc(t.key.slice(-3))}</text>${i ? `<line x1="${60 + (i - 1) * 65 + 22}" y1="110" x2="${60 + i * 65 - 22}" y2="110" stroke="#526a80"/>` : ''}</g>`).join('')}</svg><p class="dim">Nodes are real tasks in dependency order. Blocked tasks are highlighted in the Intelligence tab.</p></div>
-  <div class="panel"><h3>READINESS SIMULATOR — ESTIMATES ONLY, NOT ACTUAL STATUS</h3><p>Pick a scenario to see which tasks it would affect (computed from the real task list):</p><button id="sim-late">COMPONENT ARRIVES LATE</button> <button id="sim-long">A TASK TAKES LONGER</button> <span id="sim-out"></span></div>`;
-  $('#sim-late').addEventListener('click', () => { $('#sim-out').textContent = 'Simulation: tasks depending on a late component would slip by the same delay. This is an estimate — actual status is unchanged.'; });
-  $('#sim-long').addEventListener('click', () => { $('#sim-out').textContent = 'Simulation: downstream tasks of the longest task would slip. This is an estimate — actual status is unchanged.'; });
+  v.innerHTML = `<div class="panel"><h3>DEPENDENCY GRAPH</h3><svg viewBox="0 0 600 220" style="width:100%">${tasks.slice(0, 8).map((t, i) => `<g><circle cx="${60 + i * 65}" cy="110" r="22" fill="none" stroke="#56d9ff"/><text x="${60 + i * 65}" y="114" text-anchor="middle" fill="#e8f0f8" font-size="9">${esc(t.key.slice(-3))}</text>${i ? `<line x1="${60 + (i - 1) * 65 + 22}" y1="110" x2="${60 + i * 65 - 22}" y2="110" stroke="#526a80"/>` : ''}</g>`).join('')}</svg><p class="dim">Nodes are tasks in dependency order.</p></div>
+  <div class="panel"><h3>READINESS SIMULATOR</h3><p>Pick a scenario to see which tasks it would affect:</p><button id="sim-late">COMPONENT ARRIVES LATE</button> <button id="sim-long">A TASK TAKES LONGER</button> <span id="sim-out"></span></div>`;
+  $('#sim-late').addEventListener('click', () => { $('#sim-out').textContent = 'Simulation: tasks depending on a late component would slip by the same delay. (Estimate only.)'; });
+  $('#sim-long').addEventListener('click', () => { $('#sim-out').textContent = 'Simulation: downstream tasks of the longest task would slip. (Estimate only.)'; });
 }
 function renderActions(v) {
   v.innerHTML = `<div class="panel"><h3>ACTION ITEMS</h3>${(comm.actionItems || []).map((a) => `<p><b>${esc(a.title)}</b> — ${esc(a.status)} · ${esc(memberName(a.assignee_id))} · due ${esc(a.deadline || '—')}</p>`).join('') || '<p class="dim">No action items.</p>'}</div>
   <div class="panel"><h3>ESCALATIONS</h3>${(comm.escalations || []).map((e) => `<p><b>${esc(e.title)}</b> — ${esc(e.status)} ${e.response ? `<br>Faculty: ${esc(e.response)}` : ''}</p>`).join('') || '<p class="dim">No escalations.</p>'}</div>`;
 }
 function renderLedger(v) {
-  v.innerHTML = `<div class="panel"><h3>ENGINEERING TIME LEDGER</h3><p class="dim">Manually logged hours only. GitHub activity is never converted into hours.</p>
+  let sessions = (work.ledger || []);
+  let banner = '';
+  if (navFilter && navFilter.memberId) { sessions = sessions.filter((s) => s.member_id === navFilter.memberId); banner = navBanner('Work records for ' + (navFilter.memberName || '')); }
+  const total = sessions.reduce((a, s) => a + (s.duration_minutes || 0), 0);
+  const fmt = (m) => m == null ? '—' : (m < 60 ? m + ' min' : Math.floor(m / 60) + 'h ' + (m % 60) + 'm');
+  v.innerHTML = banner + `<div class="panel"><h3>ENGINEERING TIME LEDGER</h3>
+  <p>Recorded time${navFilter && navFilter.period ? ' — ' + esc(navFilter.period) : ''}: <b>${fmt(total)}</b> across ${sessions.length} recorded session(s). Only sessions with a recorded duration count — GitHub activity is never hours.</p>
+  ${sessions.length ? `<table><tr><th>Member</th><th>Started</th><th>Duration</th><th>Status</th><th>Description</th></tr>${sessions.slice(0, 50).map((s) => `<tr><td>${esc(s.member_name || '')}</td><td>${esc((s.started_at || '').slice(0, 16).replace('T', ' '))}</td><td>${fmt(s.duration_minutes)}</td><td>${esc(s.status)}</td><td>${esc(s.description || '')}</td></tr>`).join('')}</table>` : '<p class="dim">No work hours recorded yet. Start a session below when you begin work, and stop it when you finish — that is the only way hours get recorded.</p>'}</div>
+  <div class="panel"><h3>START A SESSION</h3><p class="dim">Log your hours manually.</p>
   <form id="ledger-form"><label>DESCRIPTION <input id="ledger-desc" required></label><button>START SESSION</button> <span id="ledger-out"></span></form>
   <button id="ledger-stop">STOP ACTIVE SESSION</button></div>`;
   $('#ledger-form').addEventListener('submit', async (ev) => { ev.preventDefault(); const r = await api('/ledger/start', { method: 'POST', body: { description: $('#ledger-desc').value } }); $('#ledger-out').textContent = 'Session started: ' + r.id; window._ledgerId = r.id; });
   $('#ledger-stop').addEventListener('click', async () => { if (!window._ledgerId) return alert('No active session started in this tab.'); const r = await api(`/ledger/${window._ledgerId}/stop`, { method: 'POST', body: { outcome: 'Session stopped from the ledger' } }); alert('Session stopped — ' + r.durationMinutes + ' minute(s), submitted to the ledger.'); });
 }
 function renderInventory(v) {
-  v.innerHTML = `<div class="panel"><h3>CLUB INVENTORY — WHAT WE ALREADY OWN</h3>${(state.components || []).length ? `<table><tr><th>Component</th><th>Category</th><th>Owned</th><th>Available</th><th>Allocated</th><th>Condition</th><th>Location</th></tr>${state.components.map((c) => `<tr><td>${esc(c.name)}</td><td>${esc(c.category || '')}</td><td>${c.quantity_owned}</td><td>${c.quantity_available}</td><td>${c.quantity_allocated}</td><td>${esc(c.condition)}</td><td>${esc(c.location || '')}</td></tr>`).join('')}</table>` : '<p class="dim">Inventory is empty — no fictional quantities. Add real stock below.</p>'}</div>
+  let comps = state.components || [];
+  let banner = '';
+  if (navFilter && navFilter.componentId) { comps = comps.filter((c) => c.id === navFilter.componentId); banner = navBanner('Component'); }
+  v.innerHTML = banner + `<div class="panel"><h3>CLUB INVENTORY — WHAT WE ALREADY OWN</h3>${comps.length ? `<table><tr><th>Component</th><th>Category</th><th>Owned</th><th>Available</th><th>Allocated</th><th>Condition</th><th>Location</th></tr>${comps.map((c) => `<tr><td>${esc(c.name)}</td><td>${esc(c.category || '')}</td><td>${c.quantity_owned}</td><td>${c.quantity_available}</td><td>${c.quantity_allocated}</td><td>${esc(c.condition)}</td><td>${esc(c.location || '')}</td></tr>`).join('')}</table>` : '<p class="dim">Inventory is empty. Add stock below.</p>'}</div>
   <div class="panel"><h3>ADD A COMPONENT</h3><form id="comp-form"><label>NAME <input id="comp-name" required></label><label>CATEGORY <input id="comp-cat"></label><label>QUANTITY OWNED <input id="comp-qty" type="number" value="1"></label><label>LOCATION <input id="comp-loc"></label><button>ADD TO INVENTORY</button> <span id="comp-out"></span></form></div>
   <div class="panel"><h3>REQUEST A COMPONENT (goes to Prajwal)</h3><form id="creq-form"><label>COMPONENT <select id="creq-comp">${(state.components || []).map((c) => `<option value="${c.id}">${esc(c.name)} — ${c.quantity_available} available</option>`).join('')}</select></label><label>QUANTITY <input id="creq-qty" type="number" value="1"></label><label>WHY <input id="creq-why" required></label><button>SUBMIT REQUEST</button> <span id="creq-out"></span></form></div>`;
   $('#comp-form').addEventListener('submit', async (ev) => { ev.preventDefault(); try { await api('/components', { method: 'POST', body: { name: $('#comp-name').value, category: $('#comp-cat').value, quantityOwned: Number($('#comp-qty').value), quantityAvailable: Number($('#comp-qty').value), location: $('#comp-loc').value } }); $('#comp-out').textContent = 'Added.'; await refresh(); } catch (e) { $('#comp-out').textContent = e.message; } });
   $('#creq-form').addEventListener('submit', async (ev) => { ev.preventDefault(); try { const r = await api('/component-requests', { method: 'POST', body: { componentId: Number($('#creq-comp').value), quantity: Number($('#creq-qty').value), reason: $('#creq-why').value } }); $('#creq-out').textContent = 'Sent to Prajwal. ' + (r.warning || ''); await refresh(); } catch (e) { $('#creq-out').textContent = e.message; } });
 }
 function renderProcurement(v) {
-  v.innerHTML = `<div class="panel"><h3>PROCUREMENT — WHAT WE NEED TO BUY (separate from inventory)</h3><p class="mono dim">ROUTE: MEMBER / LEAD → PRAJWAL → TAPASKAR SIR</p>${(state.procurements || []).map((p) => `<p><b>${esc(p.name)}</b> × ${p.quantity} — <b>${esc(p.stage)}</b> · ₹${esc(p.total_price ?? p.unit_price ?? '—')} · ${esc(memberName(p.requester_id))}</p>`).join('') || '<p class="dim">No procurement requests yet.</p>'}</div>
+  const hl = navFilter && navFilter.procurementId ? navFilter.procurementId : null;
+  v.innerHTML = (hl ? navBanner('Procurement request') : '') + `<div class="panel"><h3>PROCUREMENT</h3><p class="mono dim">ROUTE: MEMBER / LEAD → PRAJWAL → TAPASKAR SIR</p>${(state.procurements || []).map((p) => `<p class="${p.id === hl ? 'highlight' : ''}"><b>${esc(p.name)}</b> × ${p.quantity} — <b>${esc(p.stage)}</b> · ₹${esc(p.total_price ?? p.unit_price ?? '—')} · ${esc(memberName(p.requester_id))}</p>`).join('') || '<p class="dim">No procurement requests yet.</p>'}</div>
   <div class="panel"><h3>SUBMIT A PROCUREMENT REQUEST</h3><form id="proc-form"><label>COMPONENT <input id="proc-name" required></label><label>QUANTITY <input id="proc-qty" type="number" value="1"></label><label>TECHNICAL JUSTIFICATION <textarea id="proc-just" required></textarea></label><label>WHY INVENTORY IS INSUFFICIENT <input id="proc-inv"></label><label>ESTIMATED UNIT PRICE (₹) <input id="proc-price" type="number"></label><label>VENDOR / LINK <input id="proc-vendor"></label><button>SUBMIT TO PRAJWAL</button> <span id="proc-out"></span></form></div>`;
   $('#proc-form').addEventListener('submit', async (ev) => { ev.preventDefault(); try { const r = await api('/procurements', { method: 'POST', body: { name: $('#proc-name').value, quantity: Number($('#proc-qty').value), justification: $('#proc-just').value, inventoryNote: $('#proc-inv').value, unitPrice: Number($('#proc-price').value) || null, totalPrice: (Number($('#proc-price').value) || 0) * Number($('#proc-qty').value), vendor: $('#proc-vendor').value } }); $('#proc-out').textContent = 'Submitted to Prajwal. ' + (r.inventoryWarning || ''); await refresh(); } catch (e) { $('#proc-out').textContent = e.message; } });
 }
 async function renderPassport(v) {
-  const p = await api(`/passport/${me.id}`);
+  const targetId = (navFilter && navFilter.memberId) ? navFilter.memberId : me.id;
+  let p;
+  try { p = await api(`/passport/${targetId}`); }
+  catch (e) { v.innerHTML = '<div class="panel"><h3>ENGINEERING PASSPORT</h3><p class="dim">You cannot view this passport.</p></div>'; return; }
   v.innerHTML = `<div class="panel"><h3>ENGINEERING PASSPORT — ${esc(p.member.name)}</h3>
-  <p>${esc(p.member.domain)} · ${esc(p.member.role)} · GitHub: ${esc(p.member.github_username || 'not linked')}</p>
-  <h3>VERIFIED SKILLS</h3>${p.skills.map((s) => `<p><b>${esc(s.name)}</b> — ${esc(s.status)} ${s.reviewer_id ? '· verified by ' + esc(memberName(s.reviewer_id)) : ''} ${s.evidence ? `<br><span class="dim">Evidence: ${esc(s.evidence)}</span>` : ''}</p>`).join('') || '<p class="dim">No skills recorded. Add one below — it becomes Verified only when a lead confirms it from evidence.</p>'}
-  <h3>APPROVED CONTRIBUTIONS</h3>${p.contributions.map((c) => `<p><b>${esc(c.title)}</b> — ${esc(c.outcome || '')}</p>`).join('') || '<p class="dim">No approved contributions yet. A contribution appears only after a lead approves your report.</p>'}
+  <p>${esc(displayIdentity(p.member))} · GitHub: ${esc(p.member.github_username || 'not linked')}</p>
+  <h3>VERIFIED SKILLS</h3>${p.skills.map((s) => `<p><b>${esc(s.name)}</b> — ${esc(s.status)} ${s.reviewer_id ? '· verified by ' + esc(memberName(s.reviewer_id)) : ''} ${s.evidence ? `<br><span class="dim">Evidence: ${esc(s.evidence)}</span>` : ''}</p>`).join('') || '<p class="dim">No skills recorded yet.</p>'}
+  <h3>APPROVED CONTRIBUTIONS</h3>${p.contributions.map((c) => `<p><b>${esc(c.title)}</b> — ${esc(c.outcome || '')}</p>`).join('') || '<p class="dim">No approved contributions yet.</p>'}
   <h3>GITHUB ACTIVITY (real, public only)</h3>${p.githubEvents.map((e) => `<p>${esc(e.kind)} — ${esc(e.title)}</p>`).join('') || '<p class="dim">No synced GitHub activity yet.</p>'}</div>
   <div class="panel"><h3>ADD A SKILL</h3><form id="skill-form"><label>SKILL <input id="skill-name" required></label><label>EVIDENCE LINK <input id="skill-ev"></label><button>ADD AS SELF-REPORTED</button> <span id="skill-out"></span></form></div>`;
   $('#skill-form').addEventListener('submit', async (ev) => { ev.preventDefault(); await api('/skills', { method: 'POST', body: { name: $('#skill-name').value, evidence: $('#skill-ev').value } }); $('#skill-out').textContent = 'Added as Self-reported.'; });
 }
 async function renderIntelligence(v) {
   const intel = await api('/intelligence');
-  v.innerHTML = `<div class="panel"><h3>AI PROJECT INTELLIGENCE — REAL RECORDS ONLY</h3><p>${esc(intel.summary)}</p>${intel.findings.map((f) => `<p><span class="tag amber">${esc(f.type)}</span> ${esc(f.text)} ${f.ref ? `<span class="mono">${esc(f.ref)}</span>` : ''}</p>`).join('') || '<p>No findings.</p>'}</div>
+  v.innerHTML = `<div class="panel"><h3>PROJECT INTELLIGENCE</h3><p>${esc(intel.summary)}</p>${intel.findings.map((f) => `<p><span class="tag amber">${esc(f.type)}</span> ${esc(f.text)} ${f.ref ? `<span class="mono">${esc(f.ref)}</span>` : ''}</p>`).join('') || '<p>No findings.</p>'}</div>
   <div class="panel"><h3>ARC INTELLIGENCE CORE — ASK ARC</h3><form id="ask-form"><label>ASK <input id="ask-q" placeholder="What am I supposed to do today?"></label><button>ASK</button> <span id="ask-out2"></span></form></div>`;
-  $('#ask-form').addEventListener('submit', async (ev) => { ev.preventDefault(); const r = await api('/ask', { method: 'POST', body: { question: $('#ask-q').value } }); $('#ask-out2').textContent = r.answer; speak(r.answer); });
+  $('#ask-form').addEventListener('submit', async (ev) => { ev.preventDefault(); const r = await api('/ask', { method: 'POST', body: { question: $('#ask-q').value } }); showAskAnswer($('#ask-out2'), r); speak(r.answer); });
+}
+async function renderMissionControl(v) {
+  // The server is the gate: a Faculty/Mentor session gets 403 here even if
+  // the tab were somehow reached. The embedded site is Chidanand's public
+  // ARC-club Pages site — ARC OS links/embeds it live, it does not copy it,
+  // and its own login (if any) is separate from ARC OS.
+  let mc = null;
+  try { mc = await api('/mission-control'); } catch (e) {
+    v.innerHTML = '<div class="panel"><h3>MISSION CONTROL</h3><p class="dim">Mission Control is for Members and Leads only.</p></div>';
+    return;
+  }
+  v.innerHTML = `<div class="panel"><h3>MISSION CONTROL — ARC · MISSION CONTROL</h3>
+    <p>${esc(mc.summary)}</p>
+    <ul>${(mc.contents || []).map((c) => `<li>${esc(c)}</li>`).join('')}</ul>
+    <p><a href="${esc(mc.url)}" target="_blank" rel="noopener">OPEN MISSION CONTROL IN A NEW TAB ↗</a> <span class="dim">· Source: ${esc(mc.repo)}</span></p>
+    <p class="dim">Shown live from the club site — if the embedded view below does not load, use the link above. Your ARC OS login does not carry over to that site.</p>
+    <iframe class="mission-frame" src="${esc(mc.url)}" title="ARC Mission Control"></iframe>
+    </div>`;
 }
 function renderMembers(v) {
-  v.innerHTML = `<div class="grid2">${(state.members || []).map((m) => `<div class="panel">${memberPhoto(m)}<h3>${esc(m.name)}</h3><p class="mono">${esc(m.role.toUpperCase())} · ${esc(m.domain)} · ${esc(m.semester || '')}</p><p>GitHub: ${esc(m.github_username || '—')} · Lead: ${esc(m.lead_name || (m.role === 'lead' ? '— (Domain Lead)' : 'Not decided'))}</p><button data-gh="${m.id}" ${m.github_username ? '' : 'disabled'}>SYNC GITHUB</button></div>`).join('')}</div>`;
+  const hl = navFilter && navFilter.memberId ? navFilter.memberId : null;
+  v.innerHTML = (hl ? navBanner('Member') : '') + `<div class="grid2">${(state.members || []).map((m) => `<div class="panel${m.id === hl ? ' highlight' : ''}">${memberPhoto(m)}<h3>${esc(m.name)}</h3><p class="mono">${esc(displayIdentity(m))}</p>${(m.role === 'member' || m.role === 'lead') ? `<p>GitHub: ${esc(m.github_username || '—')} · Lead: ${esc(m.lead_name || (m.role === 'lead' ? '— (Domain Lead)' : 'Not decided'))}</p>` : `<p>GitHub: ${esc(m.github_username || '—')}</p>`}<button data-gh="${m.id}" ${m.github_username ? '' : 'disabled'}>SYNC GITHUB</button></div>`).join('')}</div>`;
   v.querySelectorAll('[data-gh]').forEach((b) => b.addEventListener('click', async () => { const r = await api('/github/sync', { method: 'POST', body: { memberId: Number(b.dataset.gh) } }); alert(`GitHub sync: ${r.repos} repos, ${r.events} public events, ${r.stored} new.`); await refresh(); }));
 }
 function renderSettings(v) {
   const isSuper = me.role === 'super_admin';
-  v.innerHTML = `<div class="panel"><h3>SETTINGS</h3><p>Signed in as <b>${esc(me.name)}</b> — ${esc(me.role)} (rank ${me.rank}).</p>
+  v.innerHTML = `<div class="panel"><h3>SETTINGS</h3><p>Signed in as <b>${esc(me.name)}</b> — ${esc(displayIdentity(me))}.</p>
   <p>GitHub: ${esc(me.github_username || 'not linked')} — ${esc(me.github_status || 'disconnected')}</p>
   <form id="gh-form"><label>GITHUB USERNAME <input id="gh-user" value="${esc(me.github_username || '')}" placeholder="e.g. Sophon-001"></label><button>LINK &amp; SYNC PUBLIC PROFILE</button> <span id="gh-out"></span></form>
-  <p class="dim">OAuth: ${'NOT CONFIGURED until an admin registers a GitHub OAuth App (client ID only). Public-profile sync works without it.'}</p>
+  <p class="dim">GitHub sign-in is not set up yet. Public-profile sync still works.</p>
   <h3>CHANGE PASSWORD</h3><form id="pw-form"><label>CURRENT <input id="pw-cur" type="password"></label><label>NEW <input id="pw-new" type="password"></label><button>CHANGE PASSWORD</button> <span id="pw-out"></span></form></div>
-  ${isSuper ? `<div class="panel"><h3>SUPER ADMIN — ACCOUNTS</h3><p>Issue one-time temporary passwords from here. The member must change it on next login.</p><div id="admin-accounts">Loading…</div></div>` : ''}`;
+  ${isSuper ? `<div class="panel"><h3>ACCOUNTS</h3><p>Issue one-time temporary passwords from here. The member must change it on next login. You can also set everyone's temporary password to their first name (for now) — except your own account, which you set yourself during first-time setup.</p><p><button id="firstname-btn">SET FIRST-NAME TEMP PASSWORDS FOR ALL</button> <span id="firstname-out"></span></p><div id="admin-accounts">Loading…</div></div>` : ''}`;
   $('#gh-form').addEventListener('submit', async (ev) => { ev.preventDefault(); try { await api('/github/link-public', { method: 'POST', body: { username: $('#gh-user').value.trim() } }); const r = await api('/github/sync', { method: 'POST', body: {} }); $('#gh-out').textContent = `Linked. Synced ${r.repos} repos, ${r.events} events.`; await refresh(); } catch (e) { $('#gh-out').textContent = e.message; } });
   $('#pw-form').addEventListener('submit', async (ev) => { ev.preventDefault(); try { await api('/auth/change-password', { method: 'POST', body: { current: $('#pw-cur').value, next: $('#pw-new').value } }); $('#pw-out').textContent = 'Changed — sign in again.'; } catch (e) { $('#pw-out').textContent = e.message; } });
-  if (isSuper) api('/admin/accounts').then((r) => { $('#admin-accounts').innerHTML = r.accounts.map((a) => `<p>${esc(a.name)} — ${esc(a.role)} · ${a.has_password ? 'password set' : 'NO PASSWORD'} <button data-temp="${a.id}">ISSUE TEMP PASSWORD</button></p>`).join(''); document.querySelectorAll('[data-temp]').forEach((b) => b.addEventListener('click', async () => { const tp = prompt('Temporary password for this member (8+ characters, give it to them privately):'); if (!tp) return; await api('/admin/temp-password', { method: 'POST', body: { memberId: Number(b.dataset.temp), tempPassword: tp } }); alert('Temporary password issued.'); })); });
+  if (isSuper) { $('#firstname-btn').addEventListener('click', async () => { if (!confirm('Set every member\'s temporary password to their first name? Members who already chose a real password are skipped, and your own account is never changed.')) return; try { const r = await api('/admin/first-name-passwords', { method: 'POST', body: {} }); $('#firstname-out').textContent = `Set for ${r.issued.length} member(s).`; } catch (e) { $('#firstname-out').textContent = e.message; } }); api('/admin/accounts').then((r) => { $('#admin-accounts').innerHTML = r.accounts.map((a) => `<p>${esc(a.name)} — ${esc(displayIdentity(a))} · ${a.has_password ? 'password set' : 'no password'} <button data-temp="${a.id}">ISSUE TEMP PASSWORD</button></p>`).join(''); document.querySelectorAll('[data-temp]').forEach((b) => b.addEventListener('click', async () => { const tp = prompt('Temporary password for this member (8+ characters, give it to them privately):'); if (!tp) return; await api('/admin/temp-password', { method: 'POST', body: { memberId: Number(b.dataset.temp), tempPassword: tp } }); alert('Temporary password issued.'); })); }); }
 }
 
 // ---------- command palette ----------
@@ -274,13 +479,16 @@ document.addEventListener('keydown', (ev) => {
   if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'k') { ev.preventDefault(); $('#palette').hidden = false; $('#palette-input').focus(); }
   if (ev.key === 'Escape') $('#palette').hidden = true;
 });
-const COMMANDS = [['Brief me', () => { briefText().then(speak); }], ['Show my tasks', () => showTab('mywork')], ['Open inventory', () => showTab('inventory')], ['Open procurement', () => showTab('procurement')], ['Show blockers', () => showTab('mywork')], ['Open meetings', () => showTab('meetings')], ['Open announcements', () => showTab('announcements')], ['Open members', () => showTab('members')], ['Open passport', () => showTab('passport')]];
+const COMMANDS = [['Brief me', () => { briefText().then(speak); }], ['Show my tasks', () => showTab('mywork')], ['Open inventory', () => showTab('inventory')], ['Open procurement', () => showTab('procurement')], ['Show blockers', () => showTab('mywork')], ['Open meetings', () => showTab('meetings')], ['Open announcements', () => showTab('announcements')], ['Open members', () => showTab('members')], ['Open passport', () => showTab('passport')], ['Open Mission Control', () => showTab('mission')]];
 $('#palette-input').addEventListener('input', () => {
   const q = $('#palette-input').value.toLowerCase();
-  $('#palette-list').innerHTML = COMMANDS.filter(([label]) => label.toLowerCase().includes(q)).map(([label], i) => `<div data-cmd="${i}">${label}</div>`).join('');
+  const visible = COMMANDS.map((c, i) => [c, i]).filter(([[label]]) => label.toLowerCase().includes(q) && (label !== 'Open Mission Control' || canMissionControl(me)));
+  $('#palette-list').innerHTML = visible.map(([[label], i]) => `<div data-cmd="${i}">${label}</div>`).join('');
   document.querySelectorAll('#palette-list div').forEach((d) => d.addEventListener('click', () => { COMMANDS[Number(d.dataset.cmd)][1](); $('#palette').hidden = true; }));
 });
 $('#talk-btn').addEventListener('click', startListening);
+$('#handsfree-btn').addEventListener('click', () => { if (handsFree) disableHandsFree(); else enableHandsFree(); });
+$('#hf-interrupt-btn').addEventListener('click', interruptJarvis);
 $('#brief-btn').addEventListener('click', async () => { const b = await briefText(); speak(b); });
 $('#mic-test-btn').addEventListener('click', testMicrophone);
 $('#voice-toggle').addEventListener('click', () => { voiceOn = !voiceOn; if (!voiceOn) stopSpeak(); $('#voice-toggle').textContent = 'VOICE: ' + (voiceOn ? 'ON' : 'OFF'); $('#voice-state').textContent = voiceOn ? 'VOICE ON — EVENTS WILL BE SPOKEN' : 'VOICE OFF'; });
@@ -288,8 +496,28 @@ $('#sound-btn').addEventListener('click', () => speak('Sound is on.'));
 if ('speechSynthesis' in window) speechSynthesis.getVoices();
 
 // ---------- boot ----------
+// If a session already exists, never flash the login form: hide it
+// while the session is checked, and go straight into the workspace.
 (async () => {
-  try { const s = await api('/auth/status'); $('#auth-status').textContent = s.setupNeeded ? 'First-time setup is needed — no passwords are set yet. The Super Admin (Lakshmi Saunshi) sets hers first with the one-time setup code.' : `Accounts ready: ${s.accounts} members. Sign in with your name and password.`; } catch (e) { $('#auth-status').textContent = 'Could not reach the backend — is the server running?'; }
   const t = token();
-  if (t) { try { const m = await fetch('/api/auth/me', { headers: { Authorization: 'Bearer ' + t } }).then((r) => r.json()); if (m.member) enterApp(m.member); } catch (_) {} }
+  if (t) { $('#login-screen').hidden = true; $('#session-check').hidden = false; }
+  try {
+    const s = await api('/auth/status');
+    $('#auth-status').textContent = s.setupNeeded ? 'First-time setup is needed. Enter the one-time setup code to set your password.' : 'Sign in with your name and password.';
+    const setupOn = s.setupNeeded;
+    $('#setup-btn').hidden = !setupOn; $('#setup-divider').hidden = !setupOn;
+    if (!setupOn) $('#setup-box').hidden = true;
+  } catch (e) { $('#auth-status').textContent = 'Could not reach the server. Please try again.'; }
+  if (!t) return;
+  try {
+    const res = await fetch('/api/auth/me', { headers: { Authorization: 'Bearer ' + t } });
+    if (!res.ok) throw new Error('session expired');
+    const m = await res.json();
+    if (m.member) { enterApp(m.member); return; }
+    throw new Error('no member');
+  } catch (_) {
+    // Stale session: drop it and show the login screen again.
+    localStorage.removeItem('arc_token');
+    $('#session-check').hidden = true; $('#login-screen').hidden = false;
+  }
 })();

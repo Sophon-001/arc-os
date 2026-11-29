@@ -69,16 +69,16 @@ requirement — add a card, or stop and use §5 instead.
 3. Save — Render redeploys automatically.
 4. Open the live site → **Begin first-time setup** → name
    `Lakshmi Saunshi` → the setup code → choose a password.
-   Lax becomes Super Admin (rank 1). The code is consumed on use.
+   The code is consumed on use.
 5. In ARC OS → Settings → Accounts, issue one-time temporary
    passwords to everyone else. Each person signs in and changes
-   theirs. Chidanand is already Second Admin (rank 2) in the seed.
+   theirs. Chidanand is already in the roster.
 
 ## 4. Verify the live link (before calling it "live")
 
 - [ ] Live URL loads, login screen shows, `GET /api/health`
       returns `{ "ok": true }`.
-- [ ] Lax logs in, header shows **Super Admin**.
+- [ ] Lax logs in and her name and domain show in the header.
 - [ ] Create a task as a lead, submit a report as a member,
       approve it as a lead — task becomes Completed and a
       Passport contribution appears.

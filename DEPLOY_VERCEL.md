@@ -119,18 +119,21 @@ step 3, set Root Directory to `.` (the repo root) instead of
 
 1. Open the live site → **Begin first-time setup** → name
    `Lakshmi Saunshi` → the `ARC_SETUP_CODE` from §3 → choose a
-   password (8+ characters). Lax becomes **Super Admin (rank 1)**.
+   password (8+ characters).
    The code is consumed on use.
 2. In ARC OS → Settings → Accounts, issue one-time temporary
-   passwords to everyone else. Each person signs in and changes
-   theirs. Chidanand is already **Second Admin (rank 2)** in the
-   seed; Tapaskar Sir is Faculty only, Prajwal is Mentor only.
+   passwords to everyone else — use "SET FIRST-NAME TEMP PASSWORDS
+   FOR ALL" (each member's first name, which they must change on
+   first login) or issue a different one per member. Each person
+   signs in and changes theirs. Chidanand is already in the roster;
+   Tapaskar Sir is Faculty only, Prajwal is Mentor only. Lax's own
+   account is never given a first-name password.
 
 ## 5. Verify the live link (before calling it "live")
 
 - [ ] Live URL loads, login screen shows, `GET /api/health`
       returns `{ "ok": true }`.
-- [ ] Lax logs in, header shows **Super Admin**.
+- [ ] Lax logs in and her name and domain show in the header.
 - [ ] Create a task as a lead, submit a report as a member,
       approve it as a lead — task becomes Completed and a
       Passport contribution appears.

@@ -40,24 +40,36 @@ arc-os-render/
 
 ### Roles (as agreed with Lax)
 
-| Person | Role | Rank |
+| Person | Domain | Semester |
 |---|---|---|
-| Lakshmi Saunshi (Lax) | **Super Admin — sole admin, above everyone** | 1 |
-| Chidanand Karennavar | Second Admin | 2 |
-| Dr Rakesh Tapaskar | Faculty | 3 |
-| Prajwal | Mentor | 4 |
-| 5th-sem members (12) | Domain Leads | 5 |
-| 3rd-sem members (6) | Members | 6 |
+| Lakshmi Saunshi (Lax) | Drones and Autonomous Navigation | 5th sem |
+| Chidanand Karennavar | Perception | 5th sem |
+| Dr Rakesh Tapaskar | Faculty | — |
+| Prajwal | Faculty | — |
+| 5th-sem members (12) | Domain Leads | 5th sem |
+| 3rd-sem members (6) | Members | 3rd sem |
 
-Control Systems has **no** 5th-sem lead — its lead is honestly
+Control Systems has **no** 5th-sem lead — its lead is
 "Not decided", not invented. Tapaskar Sir is Faculty only, Prajwal
-is Mentor only. No other admin exists.
+is Mentor only. (Access levels are enforced server-side; they are
+not shown as labels in the app.)
 
 ### Features (all backed by the database)
 
 - Name + password login for all 20 accounts, server-side salted-hash
-  check, sessions, logout, password change, Super-Admin temporary
+  check, sessions, logout, password change, temporary
   passwords. No access without login; no identity switching.
+  Temporary passwords (for now): every account except Lax's starts
+  with its owner's first name as a one-time temporary password and
+  must change it on first login. Lax sets her own password during
+  first-time setup — no password for her is seeded or stored anywhere.
+  From Settings → Accounts she can re-issue first-name temporary
+  passwords to everyone, or issue a different one (8+ characters) to
+  one member. Only she can do this; the Second Admin cannot change
+  her password. First names are short (only 4 of 19 are 8+
+  characters), so the first-name flow is a deliberate, narrow
+  exception to the 8-character rule: the server only ever issues the
+  member's own first name, never an arbitrary short password.
 - Plan 1: announcements (audience targeting, acknowledgment),
   async-first meetings (per-agenda threads, resolutions, Meeting
   Intelligence from real responses), decisions (Faculty/Admin-only
@@ -84,12 +96,58 @@ is Mentor only. No other admin exists.
   GitHub activity is never converted into engineering hours.
 - Time Ledger (manually logged hours only), lab reservations
   (conflict-rejecting), voice messages on tasks, member photos.
+- Mission Control add-on (Members & Leads only): a MISSION CONTROL tab
+  embeds/links Chidanand's live ARC-club site
+  (https://chidanand26.github.io/ARC-club/ — 8 core learning paths,
+  7 domain tracks, MicroDuck 8-week roadmap, domain teams, daily log
+  and semester plan). Gated server-side at GET /api/mission-control:
+  Members and Leads allowed, Faculty and Mentor get 403 and never see
+  the tab. ARC OS does not copy that site's content or its login.
 - JARVIS voice: Brief me, Talk to ARC (listen → spoken reply in one
   locked en-GB JARVIS voice), Test Microphone with a live level
   meter, honest embedded-panel / permission errors. **Mic testing
   must be done on the live link, in a full Chrome tab** —
   the Muse embedded panel cannot grant the microphone
   (SecurityError), and that is a browser limit, not an ARC OS bug.
+
+## JARVIS — Club Data Intelligence + hands-free "ARC" wake word
+
+JARVIS answers from the real club database only (server `server/src/jarvis.js`,
+endpoint `POST /api/ask`). It covers members/roles/domains, projects, tasks by
+status (assigned / started / reported / submitted / reviewed / approved /
+completed — submitted is never counted as approved), the work-time ledger,
+reports and evidence, lead feedback, announcements, meetings, decisions,
+component requests, procurement, Passport contributions, GitHub activity
+(evidence only — never hours), and Mission Control. Every answer about a
+specific record returns a navigation action (`nav`) that opens the exact
+tab/record with the member, date range, project and status filters applied;
+"open / show / take me to" navigates directly. Permissions are enforced
+server-side: a member sees their own records and their domain; a lead sees
+their team/project; faculty and mentors see club-wide records within their
+role. JARVIS never invents what is not recorded:
+
+- There is **no attendance module** in ARC OS, so attendance questions are
+  answered "not recorded" — no rankings or percentages are ever made up.
+- There is **no "autonomy team"** domain and no member called Shreyas — both
+  are refused honestly, with the real domain list given instead.
+- Work hours come only from recorded ledger sessions with a duration. GitHub
+  activity, messages and logins are never counted as hours.
+- There are no direct-message records; communication search covers task
+  discussions, meeting responses, notifications and announcements.
+
+Hands-free wake word: say **"ARC"** while ARC OS is open and hands-free mode
+is on (HANDS-FREE button in the voice bar). JARVIS replies "I'm listening.",
+takes the command, answers by voice, and returns to standby; follow-ups work
+for 10 seconds without repeating the wake word. INTERRUPT stops a spoken
+reply. The wake word is detected on-device in the browser tab via the Web
+Speech API (the same route ARC OS already uses for Talk to ARC) — no
+background audio is stored or uploaded, and nothing is recorded before the
+wake word. Honest limits: the browser's speech recognition sends audio to
+the browser vendor's speech service while hands-free is on, and the browser
+can pause recognition when the page is hidden or inactive; it does not work
+when the site is closed. A fully on-device, always-on detector would need a
+native app or a dedicated wake-word engine (e.g. Porcupine). The existing
+mic button stays as the manual fallback.
 
 ## Deploy — Vercel Hobby + Neon Postgres (free, no card)
 
@@ -111,9 +169,13 @@ Full steps in [DEPLOY_VERCEL.md](DEPLOY_VERCEL.md). Short version:
    `NODE_ENV=production` → Deploy. URL like
    `https://arc-os-xxxx.vercel.app`.
 4. **Set up:** open the live site, choose *Begin first-time setup*,
-   enter Lax's name + that code, and set her password. She becomes
-   Super Admin and issues one-time temporary passwords to everyone
-   else from Settings → Accounts.
+   enter Lax's name + that code, and set her password. She can then
+   issue one-time temporary passwords to everyone
+   else from Settings → Accounts — either each member's first name
+   (the "SET FIRST-NAME TEMP PASSWORDS FOR ALL" button, which the
+   live database needs because it was seeded before first-name
+   passwords existed) or a different one per member (8+ characters).
+   Her own account is never given a first-name password.
 5. **Verify:** open the live URL, log in as Lax, create a task,
    submit a report, check GitHub sync for Sophon-001. Only then
    is the link "live". **Mic testing is after the live link, on
