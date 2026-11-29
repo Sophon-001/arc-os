@@ -1,0 +1,54 @@
+# ARC OS — Render Blueprint
+# Deploy with: Render Dashboard → New → Blueprint → connect the GitHub repo
+# and select this file. Render creates the web service + Postgres database
+# below and wires DATABASE_URL automatically.
+#
+# IMPORTANT — Render free tier: Render's own docs / the club's earlier
+# experience (see README.md) say a credit/debit card is required even for
+# the free plan (a small temporary authorisation). If the club cannot add a
+# card, use the no-card alternative in README.md (Vercel + Neon Postgres)
+# with the SAME code — no code change is needed, only the host.
+#
+# This file deploys the ARC OS code from the `arc-os/` directory of the
+# repo. If you push this package as a standalone repo, delete the
+# `rootDir` line. If you push it as a sub-directory of Chidanand26/ARC-club,
+# keep `rootDir: arc-os`.
+
+services:
+  - type: web
+    name: arc-os
+    runtime: node
+    rootDir: arc-os
+    plan: free
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: DATABASE_URL
+        fromDatabase:
+          name: arc-os-db
+          property: connectionString
+      - key: SESSION_SECRET
+        generateValue: true
+      # Lax (Super Admin) sets this herself in the Render dashboard AFTER
+      # deploy, to a random string she invents. It is the one-time
+      # first-time-setup code. NEVER commit a real value here.
+      # - key: ARC_SETUP_CODE
+      #   sync: false
+      # Optional: a GitHub personal access token (classic, public_repo scope
+      # only) to raise the public-API rate limit for GitHub sync. Not
+      # required — public sync works without it.
+      # - key: GITHUB_TOKEN
+      #   sync: false
+      # Optional GitHub OAuth App (public client ID only; the secret is
+      # never stored in this app — see README.md § GitHub OAuth).
+      # - key: GITHUB_CLIENT_ID
+      #   sync: false
+
+databases:
+  - name: arc-os-db
+    plan: free
+    databaseName: arcos
+    user: arcos

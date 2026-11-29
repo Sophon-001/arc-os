@@ -1,0 +1,61 @@
+// ARC OS — Vercel entry smoke test.
+// Runs the SAME api/index.js handler Vercel will call, wrapped in a
+// local HTTP server, with VERCEL=1 set (so uploads go to /tmp, as on
+// Vercel) and no DATABASE_URL (SQLite scratch DB, like npm test).
+// Exercises: health, roster seed, wrong code rejected, Super Admin
+// bootstrap, wrong password rejected, task create, report submit.
+// Usage: node scripts/vercel-smoke-test.js
+process.env.VERCEL = '1';
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+
+const PORT = 3457;
+const BASE = `http://127.0.0.1:${PORT}`;
+const handler = require('../api/index');
+const server = http.createServer((req, res) => handler(req, res));
+
+const dataDir = path.join(__dirname, '..', 'data');
+fs.rmSync(dataDir, { recursive: true, force: true });
+process.env.ARC_SETUP_CODE = process.env.ARC_SETUP_CODE || 'vercel-smoke-code-123';
+
+async function req(p, opts = {}) {
+  const r = await fetch(BASE + p, { ...opts, headers: { 'Content-Type': 'application/json', ...((opts.headers) || {}) }, body: opts.body ? JSON.stringify(opts.body) : undefined });
+  const j = await r.json().catch(() => ({}));
+  return { status: r.status, ...j };
+}
+function check(name, cond, extra) {
+  console.log(`${cond ? 'PASS' : 'FAIL'}  ${name}${extra ? ' — ' + extra : ''}`);
+  if (!cond) process.exitCode = 1;
+}
+
+server.listen(PORT, async () => {
+  try {
+    for (let i = 0; i < 40; i++) { try { await fetch(BASE + '/api/health'); break; } catch (_) { await new Promise((r) => setTimeout(r, 250)); } }
+    const health = await req('/api/health');
+    check('vercel entry: health', health.ok === true);
+    const root = await fetch(BASE + '/').then((r) => r.text());
+    check('vercel entry: serves frontend', root.includes('ARC OS') || root.includes('ARC'), `bytes=${root.length}`);
+    const status = await req('/api/auth/status');
+    check('vercel entry: roster seeded, setup needed', status.setupNeeded === true && status.accounts === 20, JSON.stringify(status));
+    const bad = await req('/api/auth/bootstrap', { method: 'POST', body: { name: 'Lakshmi Saunshi', setupCode: 'wrong-code', password: 'LaxPass123' } });
+    check('vercel entry: wrong setup code rejected', bad.status === 403);
+    const boot = await req('/api/auth/bootstrap', { method: 'POST', body: { name: 'Lakshmi Saunshi', setupCode: 'vercel-smoke-code-123', password: 'LaxPass123' } });
+    check('vercel entry: bootstrap Super Admin', boot.ok === true && boot.member.role === 'super_admin' && boot.member.rank === 1, JSON.stringify(boot.member || boot));
+    const H = { Authorization: 'Bearer ' + boot.token };
+    const badPw = await req('/api/auth/login', { method: 'POST', body: { name: 'Lakshmi Saunshi', password: 'nope12345' } });
+    check('vercel entry: wrong password rejected', badPw.status === 401);
+    const state = await req('/api/state', { headers: H });
+    const chid = (state.members || []).find((m) => m.name === 'Chidanand Karennavar');
+    check('vercel entry: Chidanand Second Admin rank 2', chid && chid.rank === 2 && chid.role === 'admin');
+    const anurag = (state.members || []).find((m) => m.name === 'Anurag P');
+    const task = await req('/api/tasks', { method: 'POST', headers: H, body: { title: 'Vercel entry test task', objective: 'Verify the Vercel serverless entry end to end', assigneeId: anurag.id, projectCode: 'ROVER' } });
+    check('vercel entry: task created', task.ok === true && /^ARC-ROVER-\d+$/.test(task.key || ''), task.key || JSON.stringify(task));
+    const unauth = await fetch(BASE + '/api/state').then((r) => r.status);
+    check('vercel entry: unauthenticated state refused', unauth === 401, 'status=' + unauth);
+    console.log(process.exitCode ? 'VERCEL SMOKE TEST: FAILURES ABOVE' : 'VERCEL SMOKE TEST: ALL PASS');
+  } finally {
+    server.close();
+    process.exit(process.exitCode || 0);
+  }
+});

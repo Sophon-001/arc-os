@@ -1,0 +1,88 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ARC OS — KLE Technological University</title>
+<link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+<div class="grid-bg" aria-hidden="true"></div>
+
+<!-- LOGIN -->
+<section id="login-screen" class="login-screen">
+  <div class="login-core">
+    <img src="/assets/logo.png" alt="ARC KLE logo" class="logo">
+    <h1>ARC <span>OS</span></h1>
+    <p class="sub">AUTOMATION &amp; ROBOTICS CLUB &middot; KLE TECHNOLOGICAL UNIVERSITY</p>
+    <p class="mono dim">ENGINEERING OPERATING SYSTEM &middot; v1.0 &middot; RENDER DEPLOYMENT</p>
+    <div class="portals" id="portals">
+      <button data-portal="faculty" class="portal">FACULTY</button>
+      <button data-portal="leads" class="portal">LEADS</button>
+      <button data-portal="members" class="portal">MEMBERS</button>
+    </div>
+    <p class="mono dim" id="portal-note">Select a pathway — it is only a login route. Your stored role decides your workspace.</p>
+    <form id="login-form" class="login-form" autocomplete="off">
+      <label>NAME <input id="login-name" placeholder="e.g. Lakshmi Saunshi" required></label>
+      <label>PASSWORD <input id="login-password" type="password" placeholder="Your ARC OS password" required></label>
+      <button type="submit" class="btn-primary">SIGN IN</button>
+      <button type="button" id="setup-btn" class="btn-ghost">Begin first-time setup</button>
+      <p id="login-error" class="error" role="alert"></p>
+      <p id="setup-box" class="setup-box" hidden>
+        First-time setup (Super Admin only): enter the one-time setup code
+        from the Render environment, then choose your password.<br>
+        <input id="setup-code" placeholder="One-time setup code">
+        <input id="setup-password" type="password" placeholder="New password (8+ characters)">
+        <button type="button" id="setup-submit" class="btn-primary">SET PASSWORD &amp; BECOME SUPER ADMIN</button>
+      </p>
+    </form>
+    <p class="mono dim" id="auth-status">Checking account status…</p>
+  </div>
+</section>
+
+<!-- APP -->
+<div id="app" hidden>
+  <header class="topbar">
+    <div class="brand"><img src="/assets/logo.png" alt="ARC logo"><span>ARC OS</span><span class="mono dim">KLE TECHNOLOGICAL UNIVERSITY &middot; ENGINEERING OS</span></div>
+    <div class="top-status mono" id="top-status">REPOS — &middot; GITHUB SYNC — &middot; SESSIONS LIVE 0</div>
+    <div class="me"><img id="me-photo" alt=""><span id="me-name"></span><span id="me-role" class="mono"></span><button id="logout-btn" class="btn-ghost">LOG OUT</button></div>
+  </header>
+
+  <div class="voicebar" id="voicebar">
+    <span class="mono" id="voice-state">VOICE ON — EVENTS WILL BE SPOKEN</span>
+    <button id="talk-btn" class="btn-cyan">🎙 TALK TO ARC</button>
+    <button id="brief-btn" class="btn-ghost">🔊 BRIEF ME</button>
+    <button id="mic-test-btn" class="btn-ghost">🎤 TEST MICROPHONE</button>
+    <button id="voice-toggle" class="btn-ghost">VOICE: ON</button>
+    <button id="sound-btn" class="btn-ghost">🔔 SOUND</button>
+    <span class="mono" id="mic-level" hidden>MIC LEVEL <span id="mic-meter">▁▁▁▁▁</span></span>
+    <span class="mono" id="heard" hidden></span>
+  </div>
+  <p id="mic-error" class="error" role="alert" hidden></p>
+
+  <div class="core-wrap">
+    <svg id="core" viewBox="0 0 300 300" aria-hidden="true">
+      <circle cx="150" cy="150" r="120" class="ring r1"/><circle cx="150" cy="150" r="90" class="ring r2"/>
+      <circle cx="150" cy="150" r="60" class="ring r3"/><circle cx="150" cy="150" r="18" class="core-dot"/>
+      <g class="orbit"><circle cx="150" cy="30" r="5" class="sat"/></g>
+      <text x="150" y="155" text-anchor="middle" class="core-label" id="core-label">ARC</text>
+    </svg>
+    <div class="core-side">
+      <h2 id="workspace-title">COMMAND CENTER</h2>
+      <p class="mono dim" id="workspace-sub">Your operational briefing — real records only.</p>
+      <div id="briefing" class="briefing"></div>
+    </div>
+  </div>
+
+  <nav class="tabs" id="tabs" role="tablist"></nav>
+  <main id="view" class="view"></main>
+
+  <div id="palette" class="palette" hidden>
+    <input id="palette-input" placeholder="Type a command — try: brief me, show my tasks, open inventory, open procurement, show blockers…  (Esc to close)" aria-label="Command palette">
+    <div id="palette-list"></div>
+  </div>
+  <footer class="mono dim">ARC OS &middot; Data is stored in the backend database (Postgres on Render, SQLite locally) — never in localStorage alone. GitHub activity is never converted into engineering hours.</footer>
+</div>
+<script src="/app.js"></script>
+</body>
+</html>
