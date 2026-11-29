@@ -86,12 +86,23 @@ async function generateText(prompt, { maxTokens = 400, temperature = 0.7 } = {})
 
 async function rephraseWithGemini({ question, recordAnswer, firstName, domain, persona }) {
   if (!recordAnswer || !String(recordAnswer).trim()) return null;
+  // Empty-record answers must NEVER go through Gemini: with nothing
+  // recorded, a creative rephrase invents tasks, names and dates
+  // out of thin air ("random bullshit", Lax 2026-11-29 — she asked
+  // "my tasks" and voice invented tasks when the DB holds 0).
+  // Serve the plain record answer unchanged instead.
+  if (/\bno tasks?\b|\bnothing (is )?recorded\b|\bno .* (are|is) recorded\b|\bplate is clear\b|\bnot recorded\b/i.test(recordAnswer)) return null;
   const prompt = buildPrompt({ question, recordAnswer, firstName, domain, persona });
-  const text = await generateText(prompt, { maxTokens: 400, temperature: 0.7 });
+  const text = await generateText(prompt, { maxTokens: 400, temperature: 0 });
   if (!text) return null;
   // Guard against a runaway reply: it must stay close to the record
   // answer in length, and never be empty.
   if (text.length > Math.max(1500, recordAnswer.length * 2 + 200)) return null;
+  // Guard against invented task keys: a rephrase that names a task
+  // key (ARC-XXX-123) not present in the record answer is discarded.
+  const recordKeys = new Set((recordAnswer.match(/ARC-[A-Z]+-\d+/gi) || []).map((k) => k.toUpperCase()));
+  const replyKeys = text.match(/ARC-[A-Z]+-\d+/gi) || [];
+  if (replyKeys.some((k) => !recordKeys.has(k.toUpperCase()))) return null;
   return text;
 }
 

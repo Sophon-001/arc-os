@@ -259,6 +259,10 @@ function check(name, cond, extra) {
     check('voice: voice:true without a Gemini key returns the record answer unchanged', aVoiceFlag.direct === true && aVoiceFlag.nav && aVoiceFlag.nav.tab === 'mywork' && aVoiceFlag.conversational === false && /opening your work/i.test(aVoiceFlag.answer), aVoiceFlag.answer);
     const gNull = await gemini.rephraseWithGemini({ question: 'open my work', recordAnswer: 'Opening your work.', firstName: 'Anurag', domain: 'Perception' });
     check('voice: Gemini rephrase returns null with no API key (graceful fallback)', gNull === null, String(gNull));
+    const gEmpty = await gemini.rephraseWithGemini({ question: 'what are my tasks', recordAnswer: 'Your plate is clear right now — no tasks assigned. Either you are ahead of the game, or someone owes you work.', firstName: 'Lakshmi', domain: 'Drones and Autonomous Navigation' });
+    check('voice: empty-record answers never go through Gemini (no invented tasks)', gEmpty === null, String(gEmpty));
+    const gEmpty2 = await gemini.rephraseWithGemini({ question: 'procurement list', recordAnswer: 'No procurement requests are recorded in ARC OS yet.', firstName: 'Lakshmi', domain: 'Drones and Autonomous Navigation' });
+    check('voice: "nothing recorded" answers never go through Gemini', gEmpty2 === null, String(gEmpty2));
     const prompt = gemini.buildPrompt({ question: 'who is the admin', recordAnswer: 'The admin is Lakshmi Saunshi.', firstName: 'Lakshmi', domain: 'Drones and Autonomous Navigation' });
     check('voice: Gemini prompt forbids invented facts and carries the record answer verbatim', /Do not add any fact/.test(prompt) && prompt.includes('The admin is Lakshmi Saunshi.') && /Never joke about missed deadlines/.test(prompt), prompt.slice(0, 200));
   } else {
