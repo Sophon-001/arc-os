@@ -103,6 +103,12 @@ async function rephraseWithGemini({ question, recordAnswer, firstName, domain, p
   const recordKeys = new Set((recordAnswer.match(/ARC-[A-Z]+-\d+/gi) || []).map((k) => k.toUpperCase()));
   const replyKeys = text.match(/ARC-[A-Z]+-\d+/gi) || [];
   if (replyKeys.some((k) => !recordKeys.has(k.toUpperCase()))) return null;
+  // Guard against prompt leakage: a rephrase that echoes the
+  // rephrase instructions themselves (seen live 2026-11-29 — the
+  // voice panel showed "Address by first name (Lakshmi) at most
+  // once" after a mis-heard voice input) is discarded, and the
+  // plain record answer is served instead.
+  if (/record answer|strict rules|address by first name|rephrase (the|this)/i.test(text)) return null;
   return text;
 }
 

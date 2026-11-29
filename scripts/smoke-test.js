@@ -237,6 +237,16 @@ function check(name, cond, extra) {
   check('jarvis: direct navigation to work records', aNav.direct === true && aNav.nav && aNav.nav.tab === 'ledger', JSON.stringify(aNav.nav));
   const aOpenWork = await askQ('open my work', H2);
   check('jarvis: "open my work" navigates to My Work, no generic briefing', aOpenWork.direct === true && aOpenWork.nav && aOpenWork.nav.tab === 'mywork' && /opening your work/i.test(aOpenWork.answer) && /Anurag/.test(aOpenWork.answer), aOpenWork.answer);
+  const aMyTasksQ = await askQ('what are my tasks', H);
+  check('jarvis: "what are my tasks" (question form) answers with own tasks / clear plate, not the no-match fallback', aMyTasksQ.nav && aMyTasksQ.nav.tab === 'mywork' && /0 task\(s\)|plate is clear/i.test(aMyTasksQ.answer) && !/don\'t have an answer/.test(aMyTasksQ.answer), aMyTasksQ.answer);
+  const aHelpTask = await askQ('how do I add a task', H);
+  check('jarvis: "how do I add a task" answers from app knowledge, navigates to My Work', /CREATE A TASK/i.test(aHelpTask.answer) && aHelpTask.nav && aHelpTask.nav.tab === 'mywork', aHelpTask.answer);
+  const aHelpWhat = await askQ('what is ARC OS', H);
+  check('jarvis: "what is ARC OS" answers from app knowledge with 16 tabs', /16 tabs/.test(aHelpWhat.answer), aHelpWhat.answer);
+  const aHelpHours = await askQ('how do I log my work hours', H);
+  check('jarvis: "how do I log my work hours" answers from app knowledge', /TIME LEDGER/i.test(aHelpHours.answer) && /GitHub activity is never counted as hours/.test(aHelpHours.answer), aHelpHours.answer);
+  const aHelpPw = await askQ('how do I change my password', H);
+  check('jarvis: "how do I change my password" answers from app knowledge', /CHANGE PASSWORD/i.test(aHelpPw.answer) && aHelpPw.nav && aHelpPw.nav.tab === 'settings', aHelpPw.answer);
   const aOpenCmd = await askQ('open the command center', H2);
   check('jarvis: "open the command center" navigates directly', aOpenCmd.direct === true && aOpenCmd.nav && aOpenCmd.nav.tab === 'command', JSON.stringify(aOpenCmd.nav));
   const aOpenFeed = await askQ('show me the work feed', H2);

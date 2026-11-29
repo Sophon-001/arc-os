@@ -360,6 +360,66 @@ async function askArc(actor, question) {
   const scopeNote = '';
   const visible = visibleMembers(actor, d.members);
 
+  // 0h. About the app itself — JARVIS must also know ARC OS, not
+  // just the club records (Lax, 2026-11-29: "it should answer my
+  // questions and know everything about the app or website and full
+  // stuff"). How-to and what-is questions about the app are answered
+  // from this fixed knowledge of the real app — never invented.
+  // Placed before the record branches so "how do I add a task"
+  // never falls through to the no-match fallback.
+  const appHelp = (topic) => {
+    const h = {
+      what: 'ARC OS is the ARC Robotics Club\'s workspace — one place for club tasks, engineering reports, inventory and procurement. It has 16 tabs: Command, My Work, Work Feed, Announcements, Meetings, Projects, Graph + Simulator, Action Items, Time Ledger, Club Inventory, Procurement, Passport, Intelligence, Mission Control, Members and Settings.',
+      tabs: 'The 16 tabs are: Command (your overview), My Work (your tasks and reports), Work Feed, Announcements, Meetings, Projects, Graph + Simulator, Action Items, Time Ledger (your recorded work hours), Club Inventory, Procurement, Passport (your skills and GitHub), Intelligence (ask me here), Mission Control (your domain learning), Members, and Settings.',
+      task: 'To add a task: open the MY WORK tab, scroll down to CREATE A TASK, fill in the title, objective, who it is for, due date and priority, then CREATE TASK. Only leads and above can assign tasks. A task you create goes to the person you picked.',
+      project: 'The PROJECTS tab lists projects, but it has no add form yet — projects are created by leads and above. Tell me the code and name and I can explain what to do, or ask Lakshmi to add it.',
+      meeting: 'To add a meeting: open the MEETINGS tab, scroll down to CREATE A MEETING, give it a title, purpose and expected outcome, pick Asynchronous or Live, then CREATE MEETING.',
+      announcement: 'To add an announcement: open the ANNOUNCEMENTS tab, scroll down to PUBLISH ANNOUNCEMENT, write a title and message, pick who it is for and the priority, then PUBLISH.',
+      procurement: 'To request something to buy: open the PROCUREMENT tab and fill in the form at the bottom — name, quantity, vendor, price and why you need it. It goes Member or Lead, then Prajwal, then Tapaskar Sir. Approval is not a purchase — stock is added only when it is received.',
+      inventory: 'To add stock: open the CLUB INVENTORY tab and use Add stock below the table. To request a component you need: use the component request form there — it goes to Prajwal.',
+      hours: 'To record work time: open the TIME LEDGER tab, start a session with a description of what you are working on, then stop it when you finish — the minutes go on the ledger. Only recorded sessions count as hours; GitHub activity is never counted as hours.',
+      report: 'To submit work: open MY WORK, find your task, and use SUBMIT ENGINEERING REPORT — what you worked on, what you completed, what did not work, evidence or a GitHub link, and the next step. Submitting moves the task to In Review — it never completes a task by itself; your lead must approve it.',
+      password: 'To change your password: open SETTINGS, find CHANGE PASSWORD, type your current password and the new one (8 or more characters), then CHANGE PASSWORD. If you have forgotten your current password, ask Lakshmi — only she can issue a temporary password.',
+      roles: 'Lakshmi Saunshi runs ARC OS. Chidanand Karennavar is the second admin and can manage members, tasks, reviews, inventory and procurement. 5th-sem members are Domain Leads, 3rd-sem are Members. Dr Rakesh Tapaskar is Faculty Mentor and Prajwal is Mentor — neither is an admin.',
+      wake: 'To talk to me hands-free: turn HANDS-FREE on in the voice bar, then just say "ARC" followed by your question — for example "ARC, what are my tasks?" I listen for 10 seconds after the wake word, then go back to standby. It only works while this tab is open.',
+      login: 'To sign in: pick your path — Faculty, Leads or Members — type your name exactly as it is in the club list, and your password. New members sign in with their first name as a temporary password and must change it on first login.',
+      mission: 'Mission Control is your learning hub — open the MISSION CONTROL tab. It shows only your own domain\'s learning paths, plus the 8 core paths from level 1 to 7 and the boss level. Everyone\'s work and tasks are visible to everyone, but learning is personalised to your domain.',
+      github: 'To link GitHub: open the MEMBERS tab, find your card and SYNC GITHUB. Your public GitHub activity shows on your Passport as evidence only — it never counts as work hours and never completes a task.',
+    };
+    return h[topic] || null;
+  };
+  if (/\b(what is|what'?s|tell me about|explain)\b.*\b(arc os|this app|this site|this website|arc)\b/.test(q) || /^what is (this|arc)/.test(q)) {
+    const a = appHelp('what');
+    return { answer: a, nav: nav('command', 'Open Command Center', {}) };
+  }
+  if (/\bwhat (are|is) the tabs\b|\blist (the )?tabs\b|\bwhat tabs\b/.test(q)) {
+    return { answer: appHelp('tabs'), nav: nav('command', 'Open Command Center', {}) };
+  }
+  if (/\bhow (do|can|to) i\b/.test(q) || /\bhow to\b/.test(q)) {
+    if (/\btask\b/.test(q)) return { answer: appHelp('task'), nav: nav('mywork', 'Open My Work', {}) };
+    if (/\bproject\b/.test(q)) return { answer: appHelp('project'), nav: nav('projects', 'Open projects', {}) };
+    if (/\bmeeting\b/.test(q)) return { answer: appHelp('meeting'), nav: nav('meetings', 'Open meetings', {}) };
+    if (/\bannouncement\b/.test(q)) return { answer: appHelp('announcement'), nav: nav('announcements', 'Open announcements', {}) };
+    if (/\b(procurement|buy|order|purchase)\b/.test(q)) return { answer: appHelp('procurement'), nav: nav('procurement', 'Open procurement', {}) };
+    if (/\b(inventory|stock|component)\b/.test(q)) return { answer: appHelp('inventory'), nav: nav('inventory', 'Open inventory', {}) };
+    if (/\b(hours?|time|log (my )?work|record (my )?work)\b/.test(q)) return { answer: appHelp('hours'), nav: nav('ledger', 'Open work records', {}) };
+    if (/\b(report|submit (my )?work)\b/.test(q)) return { answer: appHelp('report'), nav: nav('mywork', 'Open My Work', {}) };
+    if (/\b(password|change my password|forgot (my )?password|reset (my )?password)\b/.test(q)) return { answer: appHelp('password'), nav: nav('settings', 'Open settings', {}) };
+    if (/\b(sign in|log in|login)\b/.test(q)) return { answer: appHelp('login'), nav: nav('command', 'Open Command Center', {}) };
+    if (/\b(github|sync)\b/.test(q)) return { answer: appHelp('github'), nav: nav('members', 'Open Member Directory', {}) };
+    if (/\b(mission control|learn|learning)\b/.test(q)) return { answer: appHelp('mission'), nav: nav('mission', 'Open Mission Control', {}) };
+    if (/\b(wake|hands.?free|talk to you|voice)\b/.test(q)) return { answer: appHelp('wake'), nav: nav('intelligence', 'Open Intelligence', {}) };
+  }
+  if (/\bwho (is|are) (the )?(admin|in charge|running)\b/.test(q)) {
+    return { answer: appHelp('roles'), nav: nav('members', 'Open Member Directory', {}) };
+  }
+  if (/\bhow does (the )?(wake word|hands.?free|voice)\b/.test(q) || /\bwake word\b/.test(q)) {
+    return { answer: appHelp('wake'), nav: nav('intelligence', 'Open Intelligence', {}) };
+  }
+  if (/\bwhat is mission control\b|\bwhat is (the )?mission\b/.test(q)) {
+    return { answer: appHelp('mission'), nav: nav('mission', 'Open Mission Control', {}) };
+  }
+
   // 0m. Personal memory commands — handled here, before the club
   // record branches, because they are about THIS user's memory, not
   // the club records. All of it is scoped to the signed-in user's
@@ -626,6 +686,18 @@ async function askArc(actor, question) {
     const list = d.tasks.filter((t) => canViewTask(actor, t));
     if (!list.length) return { answer: 'No tasks are recorded in ARC OS yet.', nav: nav('feed', 'Open work feed', {}) };
     return { answer: `${list.length} task(s) recorded: ${list.slice(0, 5).map((t) => `${t.key} "${t.title}" — ${t.status} (${memberName(d.members, t.assignee_id)})`).join('; ')}${list.length > 5 ? `, and ${list.length - 5} more` : ''}.`, nav: nav('feed', 'Open work feed', {}) };
+  }
+
+  // 5c. "My tasks" as a QUESTION ("what are my tasks", "do I have
+  // any tasks") — the question form fell through to the no-match
+  // fallback while the command form ("show my tasks") worked, so
+  // Lax's "what are my tasks" got "I don't have an answer" live
+  // (2026-11-29, after the Gemini fix push). Same answer as the
+  // command form: the user's own tasks, or the clear plate.
+  if (/\bmy (tasks?|work)\b/.test(q)) {
+    const mine = d.tasks.filter((t) => t.assignee_id === actor.id);
+    const open = mine.filter((t) => !['Completed', 'Reviewed'].includes(t.status));
+    return { answer: `${profile.first}, you have ${mine.length} task(s), ${open.length} still open${open.length ? ': ' + open.slice(0, 3).map((t) => `${t.key} "${t.title}" — ${t.status}`).join('; ') + '.' : '.'} ${personalLine(profile)}`, nav: nav('mywork', 'Open my work', { memberId: actor.id, memberName: actor.name }), direct: true };
   }
 
   // 6. Component request status / list. A list question ("component
